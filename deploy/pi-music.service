@@ -1,0 +1,41 @@
+[Unit]
+Description=Pi Music Player
+After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service
+# Only one of these can own the screen. Starting the desktop stops the player, and vice versa.
+Conflicts=getty@tty1.service lightdm.service
+# Never give up restarting.
+StartLimitIntervalSec=0
+
+[Service]
+# The app reports when its screen is up, then checks in every 10 seconds.
+# If it doesn't start or it freezes, it is restarted, which also counts against a new version.
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=45
+WatchdogSec=30
+TimeoutStopSec=10
+Restart=always
+RestartSec=2
+
+User=music
+WorkingDirectory=/var/lib/pi-music
+# Pick the version to run, going back to the old one if a new one keeps failing.
+ExecStartPre=+/usr/bin/setpriv --reuid=music --regid=music --clear-groups /opt/pi-music/select-release
+# The app may only draw while its own virtual screen is showing (the desktop uses tty7).
+ExecStartPre=+/usr/bin/chvt 1
+ExecStart=/var/lib/pi-music/app/current/pi-music-player
+Environment=SLINT_BACKEND=linuxkms-femtovg
+
+# Run as a real login on the screen. This grants display and touch access without root,
+# and the audio system only offers Bluetooth to someone logged in at the screen.
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

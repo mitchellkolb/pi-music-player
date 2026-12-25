@@ -1,0 +1,20 @@
+#!/bin/sh
+# Minimal stand-in for pkg-config: answers from the Pi's .pc files only.
+dir="$PI_SYSROOT/usr/lib/aarch64-linux-gnu/pkgconfig"
+mode=libs; name=
+for arg in "$@"; do
+  case "$arg" in
+    --version) echo 1.8.1; exit 0 ;;
+    --modversion) mode=version ;;
+    -*) ;;
+    [0-9]*|'>='|'='|'<') ;;
+    *) [ -n "$name" ] || name=${arg%% *} ;;
+  esac
+done
+pc="$dir/$name.pc"
+[ -f "$pc" ] || { echo "no $name.pc in the Pi sysroot" >&2; exit 1; }
+if [ "$mode" = version ]; then
+  sed -n 's/^Version: *//p' "$pc"
+else
+  echo "-L$PI_SYSROOT/usr/lib/aarch64-linux-gnu $(sed -n 's/^Libs: *//p' "$pc" | tr ' ' '\n' | grep '^-l' | tr '\n' ' ')"
+fi

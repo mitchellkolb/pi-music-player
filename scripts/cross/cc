@@ -1,0 +1,5 @@
+#!/bin/sh
+# Compiles and links Linux ARM code on the Mac using the libraries copied from the Pi.
+exec /usr/bin/clang --target=aarch64-linux-gnu --sysroot="$PI_SYSROOT" \
+  --gcc-toolchain="$PI_SYSROOT/usr" -Wno-unused-command-line-argument \
+  --ld-path="$PI_LLD" "$@"

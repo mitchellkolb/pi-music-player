@@ -1,0 +1,90 @@
+export component App inherits Window {
+    in property <string> version;
+    in property <bool> can-update;
+    in property <bool> updating;
+    in property <float> update-progress;
+    in property <string> update-message;
+    callback update();
+
+    title: "Pi Music Player";
+    preferred-width: 1024px;
+    preferred-height: 600px;
+    background: #12151c;
+    default-font-size: 22px;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 64px;
+        background: #1d222d;
+
+        Text {
+            x: 24px;
+            text: "Pi Music Player";
+            color: #f2f4f8;
+            font-weight: 600;
+        }
+
+        Text {
+            x: parent.width - self.width - 24px;
+            text: "Version " + root.version;
+            color: #a9b2c3;
+        }
+    }
+
+    Text {
+        y: 170px;
+        text: "Software update";
+        color: #f2f4f8;
+        font-size: 40px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 240px;
+        width: 860px;
+        height: 60px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        color: #a9b2c3;
+        text: !root.can-update ? "Updates only work on the player itself."
+            : root.update-message != "" ? root.update-message
+            : "Press Update to get the newest version. The player restarts when it's done.";
+    }
+
+    Rectangle {
+        y: 330px;
+        width: 360px;
+        height: 110px;
+        border-radius: 16px;
+        background: !area.enabled ? #2a3040 : area.pressed ? #2f6fd6 : #3f86f5;
+
+        Text {
+            text: root.updating ? "Updating…" : "Update";
+            color: area.enabled ? white : #a9b2c3;
+            font-size: 32px;
+            font-weight: 600;
+        }
+
+        area := TouchArea {
+            enabled: root.can-update && !root.updating;
+            clicked => { root.update(); }
+        }
+    }
+
+    if root.updating: Rectangle {
+        y: 470px;
+        width: 360px;
+        height: 8px;
+        border-radius: 4px;
+        background: #2a3040;
+
+        Rectangle {
+            x: 0;
+            width: parent.width * root.update-progress;
+            border-radius: 4px;
+            background: #3f86f5;
+        }
+    }
+}

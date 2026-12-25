@@ -1,0 +1,78 @@
+# Pushing a tag such as v0.2.0 builds that version for the Pi and publishes it.
+# The player's Update button downloads whichever release GitHub marks as latest.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    # Same Debian version as the Pi, so the app links against matching libraries.
+    container: debian:trixie
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            pkg-config libinput-dev libudev-dev libgbm-dev libxkbcommon-dev libseat-dev \
+            libfontconfig-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal -c clippy -c rustfmt
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || {
+            echo "Tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1; }
+
+      - name: Test
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          sh tests/select-release.sh
+
+      - name: Build
+        run: |
+          cargo build --locked --release
+          mkdir out
+          cp target/release/pi-music-player out/pi-music-player-aarch64
+          cd out
+          printf '{"version":"%s","url":"%s","size":%s,"sha256":"%s"}\n' \
+            "${GITHUB_REF_NAME#v}" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/pi-music-player-aarch64" \
+            "$(stat -c %s pi-music-player-aarch64)" \
+            "$(sha256sum pi-music-player-aarch64 | cut -d' ' -f1)" > manifest.json
+          cat manifest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" pi-music-player-aarch64 manifest.json
+          --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

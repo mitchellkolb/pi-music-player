@@ -1,0 +1,44 @@
+#!/bin/sh
+# Runs before every start of the player and decides which version starts.
+# A new version gets three starts to prove itself. If it hasn't confirmed by then,
+# or its file is missing, the player goes back to the previous version.
+# It is kept outside the releases so that a bad update can't break it.
+set -u
+store="${1:-/var/lib/pi-music/app}"
+app=pi-music-player
+cd "$store" || exit 1
+
+name() { basename "$(readlink "$1" 2>/dev/null)" 2>/dev/null; }
+put() { printf '%s\n' "$2" > ".$1.tmp" && sync ".$1.tmp" && mv -f ".$1.tmp" "$1"; }
+
+roll_back() {
+  bad=$(name current); good=$(name previous)
+  if [ -z "$good" ] || [ "$good" = "$bad" ] || [ ! -x "releases/$good/$app" ]; then
+    echo "version ${bad:-unknown} is failing and there is no older version to use"
+    rm -f pending
+    return
+  fi
+  echo "version $bad failed, going back to $good"
+  put rejected "$bad"
+  ln -sfn "releases/$good" .current.tmp && mv -fT .current.tmp current
+  rm -f pending
+}
+
+current=$(name current)
+if [ -f pending ]; then
+  version=; starts=
+  read -r version starts < pending
+  case "$starts" in ''|*[!0-9]*) starts=0 ;; esac
+  if [ "$version" != "$current" ]; then
+    # Power failed before the switch finished. The old version is still in place.
+    rm -f pending
+  elif [ "$starts" -ge 3 ]; then
+    roll_back
+  else
+    put pending "$version $((starts + 1))"
+    echo "trying version $version, start $((starts + 1)) of 3"
+  fi
+fi
+[ -x "current/$app" ] || roll_back
+sync .
+exit 0
