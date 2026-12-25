@@ -13,13 +13,13 @@ use crate::{
     bluetooth::{Action, Bluetooth, News},
     chooser::{Chooser, Do, Plug, Saved, Sink, View},
     library::Change,
+    line::Line,
     volume::Kind,
 };
 
 /// Reports often come in groups, and searching for speakers makes many of them.
 const GATHER_OUTPUTS: Duration = Duration::from_millis(50);
 const GATHER_RADIO: Duration = Duration::from_millis(300);
-const RETRY: Duration = Duration::from_secs(2);
 
 /// The outputs of the audio system.
 trait Outputs: Send {
@@ -89,61 +89,6 @@ trait Connect {
     /// Both report changes to `news`.
     fn outputs(&self, news: Sender<Message>) -> io::Result<Box<dyn Outputs>>;
     fn bluetooth(&self, news: Sender<Message>) -> io::Result<Box<dyn Bluetooth>>;
-}
-
-/// A connection that is made again when it breaks.
-struct Line<T: ?Sized> {
-    name: &'static str,
-    open: Option<Box<T>>,
-    /// When to look what there is.
-    look_at: Option<Instant>,
-    trouble: String,
-}
-
-impl<T: ?Sized> Line<T> {
-    fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            open: None,
-            look_at: Some(Instant::now()),
-            trouble: String::new(),
-        }
-    }
-
-    fn changed(&mut self, gather: Duration) {
-        // Without a connection there is nothing to look at before the next attempt.
-        if self.open.is_some() {
-            self.look_at.get_or_insert(Instant::now() + gather);
-        }
-    }
-
-    /// Does something with the connection. `None` means that it doesn't work now.
-    fn with<R>(
-        &mut self,
-        connect: impl FnOnce() -> io::Result<Box<T>>,
-        action: impl FnOnce(&mut T) -> io::Result<R>,
-    ) -> Option<R> {
-        let result = match &mut self.open {
-            Some(open) => action(open),
-            None => connect().and_then(|open| action(self.open.insert(open))),
-        };
-        result
-            .inspect(|_| self.trouble.clear())
-            .map_err(|error| {
-                let error = error.to_string();
-                if self.trouble != error {
-                    println!("{}: {error}", self.name);
-                    self.trouble = error;
-                }
-                self.open = None;
-                self.look_at = Some(Instant::now() + RETRY);
-            })
-            .ok()
-    }
-
-    fn is_due(&mut self, now: Instant) -> bool {
-        self.look_at.take_if(|at| *at <= now).is_some()
-    }
 }
 
 fn run(
@@ -550,7 +495,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*tried.lock().unwrap(), ["outputs", "bluetooth"]);
-        thread::sleep(RETRY);
+        thread::sleep(crate::line::RETRY);
         assert_eq!(tried.lock().unwrap().len(), 4);
     }
 }

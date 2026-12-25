@@ -1,4 +1,5 @@
 import { Theme, Button, Slider } from "widgets.slint";
+import { CableIcon, WifiIcon } from "wifi.slint";
 
 component SkipButton inherits Button {
     in property <string> word;
@@ -192,6 +193,11 @@ export component PlayerScreen inherits Rectangle {
     /// Whether the music goes to a Bluetooth speaker, or should.
     in property <bool> bluetooth;
     in property <bool> speaker-missing;
+    /// How well the network is received. 0 without one.
+    in property <int> wifi-bars;
+    in property <bool> cable;
+    /// Empty until the time is certain.
+    in property <string> clock;
     callback like();
     callback dislike();
     callback undo();
@@ -212,6 +218,14 @@ export component PlayerScreen inherits Rectangle {
         background: Theme.bar;
 
         Text {
+            x: 32px;
+            text: root.clock;
+            color: Theme.text;
+            font-size: 28px;
+            font-weight: 600;
+        }
+
+        Text {
             text: "Offline";
             color: Theme.quiet;
             font-size: 24px;
@@ -221,6 +235,16 @@ export component PlayerScreen inherits Rectangle {
             x: 788px;
             bluetooth: root.bluetooth;
             missing: root.speaker-missing;
+        }
+
+        if root.cable: CableIcon {
+            x: 844px;
+        }
+
+        if !root.cable: WifiIcon {
+            x: 844px;
+            bars: root.wifi-bars;
+            missing: root.wifi-bars == 0;
         }
 
         Button {

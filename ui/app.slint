@@ -1,17 +1,23 @@
 import { Theme, Button, Page, Row, Switch, Touches } from "widgets.slint";
 import { PlayerScreen } from "player.slint";
 import { BluetoothPage, BluetoothSpeaker, SpeakerPage } from "speaker.slint";
+import { NetworkTap, QuestionPage, WifiNetwork, WifiPage } from "wifi.slint";
+import { KeyboardLayer, KeyboardShift, PasswordPage, SpecialKey } from "keyboard.slint";
 
-export { BluetoothSpeaker }
+export { BluetoothSpeaker, KeyboardLayer, KeyboardShift, NetworkTap, SpecialKey, WifiNetwork }
 
-export enum Screen { player, settings, speaker, bluetooth, update }
+export enum Screen {
+    player, settings, speaker, bluetooth, wifi, password, join-open, forget, update
+}
 
 component SettingsList inherits Page {
     in property <string> version;
     in property <bool> shuffle;
     in property <string> output;
+    in property <string> network;
     callback toggle-shuffle();
     callback open-speaker();
+    callback open-wifi();
     callback open-update();
 
     title: "Settings";
@@ -25,6 +31,13 @@ component SettingsList inherits Page {
 
     Row {
         y: 208px;
+        name: "Wi-Fi";
+        value: root.network;
+        clicked => { root.open-wifi(); }
+    }
+
+    Row {
+        y: 312px;
         name: "Shuffle";
         clicked => { root.toggle-shuffle(); }
 
@@ -44,7 +57,7 @@ component SettingsList inherits Page {
     }
 
     Row {
-        y: 312px;
+        y: 416px;
         name: "Software update";
         value: "Version " + root.version;
         clicked => { root.open-update(); }
@@ -167,6 +180,49 @@ export component App inherits Window {
     callback disconnect-speaker(string);
     callback leave-bluetooth();
 
+    /// Empty until the time is certain.
+    in property <string> clock;
+
+    in property <bool> wifi-available;
+    in property <bool> wifi-on;
+    /// The network in use, or nothing.
+    in property <string> wifi-name;
+    /// From 1 to 4. 0 without a network.
+    in property <int> wifi-bars;
+    in property <bool> cable;
+    in property <bool> wifi-searching;
+    /// Somebody waits for a network.
+    in-out property <bool> wifi-busy;
+    in property <string> wifi-message;
+    in property <[WifiNetwork]> networks;
+    /// The network that the page after the list is about.
+    in-out property <WifiNetwork> network;
+    callback show-networks(bool);
+    callback clear-wifi-message();
+    callback search-networks();
+    callback switch-on-wifi();
+    callback connect-network(string);
+    callback join-open-network(string);
+    /// With what was typed.
+    callback join-network(string);
+    callback cancel-network();
+    callback forget-network(string);
+
+    /// What was typed, or a dot for each character.
+    in property <string> password;
+    in property <bool> password-readable;
+    in property <bool> password-possible;
+    in property <string> password-hint;
+    in property <[string]> top-keys;
+    in property <[string]> middle-keys;
+    in property <[string]> bottom-keys;
+    in property <KeyboardLayer> keyboard-layer;
+    in property <KeyboardShift> keyboard-shift;
+    callback type-key(string);
+    callback press-key(SpecialKey);
+    callback show-password(bool);
+    callback clear-password();
+
     /// An answer to something that was tapped. It goes away by itself.
     property <string> message;
 
@@ -217,6 +273,9 @@ export component App inherits Window {
         unsaved: root.unsaved;
         bluetooth: root.speaker-in-use || root.speaker-missing;
         speaker-missing: root.speaker-missing;
+        wifi-bars: root.wifi-bars;
+        cable: root.cable;
+        clock: root.clock;
         like => { root.like(root.song); }
         dislike => { root.dislike(root.song); }
         undo => {
@@ -238,12 +297,14 @@ export component App inherits Window {
         shuffle: root.shuffle;
         output: !root.bluetooth-chosen ? "Wired"
             : root.speaker-missing ? "Speaker not connected" : "Bluetooth";
+        network: root.wifi-name != "" ? root.wifi-name : root.cable ? "Cable" : "Not connected";
         toggle-shuffle => {
             root.shuffle = !root.shuffle;
             root.choose-shuffle(root.shuffle);
         }
         back => { root.screen = Screen.player; }
         open-speaker => { root.screen = Screen.speaker; }
+        open-wifi => { root.screen = Screen.wifi; }
         open-update => { root.screen = Screen.update; }
     }
 
@@ -275,6 +336,98 @@ export component App inherits Window {
         back => { root.screen = Screen.speaker; }
     }
 
+    if root.screen == Screen.wifi: WifiPage {
+        width: 100%;
+        height: 100%;
+        available: root.wifi-available;
+        on: root.wifi-on;
+        cable: root.cable;
+        searching: root.wifi-searching;
+        busy: root.wifi-busy;
+        message: root.wifi-message;
+        networks: root.networks;
+        search => { root.search-networks(); }
+        cancel => { root.cancel-network(); }
+        switch-on => { root.switch-on-wifi(); }
+        open(network) => {
+            root.network = network;
+            root.clear-wifi-message();
+            if network.tap == NetworkTap.connect {
+                root.connect-network(network.key);
+            } else if network.tap == NetworkTap.password {
+                root.screen = Screen.password;
+            } else if network.tap == NetworkTap.confirm {
+                root.screen = Screen.join-open;
+            }
+        }
+        forget(network) => {
+            root.network = network;
+            root.screen = Screen.forget;
+        }
+        back => { root.screen = Screen.settings; }
+    }
+
+    if root.screen == Screen.password: PasswordPage {
+        width: 100%;
+        height: 100%;
+        name: root.network.name;
+        shown: root.password;
+        readable: root.password-readable;
+        possible: root.password-possible;
+        hint: root.password-hint;
+        message: root.wifi-message;
+        connecting: root.wifi-busy;
+        top: root.top-keys;
+        middle: root.middle-keys;
+        bottom: root.bottom-keys;
+        layer: root.keyboard-layer;
+        shift: root.keyboard-shift;
+        type(key) => { root.type-key(key); }
+        press(key) => { root.press-key(key); }
+        show(readable) => { root.show-password(readable); }
+        connect => {
+            // At once, so that a second tap finds nothing to start.
+            root.wifi-busy = true;
+            root.join-network(root.network.key);
+        }
+        cancel => { root.cancel-network(); }
+        back => {
+            root.cancel-network();
+            root.clear-wifi-message();
+            root.screen = Screen.wifi;
+        }
+    }
+
+    if root.screen == Screen.join-open: QuestionPage {
+        width: 100%;
+        height: 100%;
+        title: "Open network";
+        name: root.network.name;
+        question: "This network has no password. Anybody can join it, and others may be able to see what is sent over it.";
+        yes: "Connect";
+        accept => {
+            root.join-open-network(root.network.key);
+            root.screen = Screen.wifi;
+        }
+        back => { root.screen = Screen.wifi; }
+    }
+
+    if root.screen == Screen.forget: QuestionPage {
+        width: 100%;
+        height: 100%;
+        title: "Forget this network?";
+        name: root.network.name;
+        question: root.network.connected
+            ? "The player disconnects from it and won't connect to it by itself any more."
+            : "The player won't connect to it by itself any more.";
+        yes: "Forget";
+        accept => {
+            root.forget-network(root.network.key);
+            root.screen = Screen.wifi;
+        }
+        back => { root.screen = Screen.wifi; }
+    }
+
     if root.screen == Screen.update: UpdatePage {
         width: 100%;
         height: 100%;
@@ -288,16 +441,20 @@ export component App inherits Window {
     }
 
     // Settings that nobody is using go back to the player, but not while somebody waits for an
-    // update or a speaker.
+    // update, a speaker or a network. Whoever is in the middle of a password may have gone to
+    // look it up.
     property <int> touches: Touches.count;
     changed touches => { leave-settings.restart(); }
     changed screen => {
         leave-settings.restart();
         if root.screen != Screen.bluetooth { root.leave-bluetooth(); }
+        root.show-networks(root.screen == Screen.wifi);
+        if root.screen != Screen.password { root.clear-password(); }
+        if root.screen == Screen.settings || root.screen == Screen.player { root.clear-wifi-message(); }
     }
     leave-settings := Timer {
-        interval: 120s;
-        running: root.screen != Screen.player && !root.updating && !root.bluetooth-busy;
+        interval: root.password != "" ? 600s : 120s;
+        running: root.screen != Screen.player && !root.updating && !root.bluetooth-busy && !root.wifi-busy;
         triggered => { root.screen = Screen.player; }
     }
 }

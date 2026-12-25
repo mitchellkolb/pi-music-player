@@ -27,6 +27,8 @@ export component Button inherits Rectangle {
     in property <bool> enabled: true;
     out property <color> text-color: !root.enabled ? Theme.quiet : root.main ? Theme.main-text : Theme.text;
     callback clicked();
+    /// The finger has just come down.
+    callback pressed();
 
     border-radius: 12px;
     background: !root.enabled ? Theme.bar
@@ -37,7 +39,10 @@ export component Button inherits Rectangle {
         enabled: root.enabled;
         clicked => { root.clicked(); }
         pointer-event(event) => {
-            if event.kind == PointerEventKind.down { Touches.count += 1; }
+            if event.kind == PointerEventKind.down {
+                Touches.count += 1;
+                root.pressed();
+            }
         }
     }
 
@@ -132,7 +137,10 @@ export component Row inherits Button {
     }
 
     if root.value != "": Text {
-        x: parent.width - self.width - 28px;
+        x: 360px;
+        width: parent.width - 388px;
+        horizontal-alignment: right;
+        overflow: elide;
         text: root.value;
         color: Theme.quiet;
         font-size: 24px;

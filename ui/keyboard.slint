@@ -1,0 +1,341 @@
+import { Theme, Button, Page, Touches } from "widgets.slint";
+
+export enum KeyboardLayer { letters, numbers, symbols }
+export enum KeyboardShift { off, once, locked }
+export enum SpecialKey { shift, delete, letters, numbers, symbols }
+
+/// Acts as soon as the finger is down, because fast typing overlaps.
+component Key inherits Rectangle {
+    in property <string> label;
+    in property <length> font-size: 36px;
+    in property <bool> special;
+    in property <bool> selected;
+    /// Acts again and again while the finger stays.
+    in property <bool> repeats;
+    callback act();
+
+    property <bool> pale: area.pressed || root.selected;
+    out property <color> text-color: root.pale ? Theme.main-text : Theme.text;
+    property <bool> repeating;
+
+    height: 92px;
+    border-radius: 10px;
+    background: root.pale ? Theme.main : root.special ? Theme.bar : Theme.button;
+
+    area := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                Touches.count += 1;
+                root.repeating = false;
+                if Fingers.is-new(event.touch-finger-id) { root.act(); }
+            } else if event.kind == PointerEventKind.up {
+                Fingers.lift(event.touch-finger-id);
+            }
+        }
+    }
+
+    Timer {
+        interval: root.repeating ? 90ms : 500ms;
+        running: root.repeats && area.pressed;
+        triggered => {
+            root.repeating = true;
+            Touches.count += 1;
+            root.act();
+        }
+    }
+
+    Text {
+        text: root.label;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: 600;
+    }
+
+    @children
+}
+
+/// While two fingers are down, only the first one counts. When the second one goes first, the
+/// first one seems to come down again, but it must not type twice.
+global Fingers {
+    property <int> down;
+    property <bool> stays;
+
+    public function is-new(finger: int) -> bool {
+        if root.stays && finger == root.down {
+            root.stays = false;
+            return false;
+        }
+        root.stays = false;
+        root.down = finger;
+        return true;
+    }
+
+    /// A second finger that comes down says so here, before the first one is lifted.
+    public function lift(finger: int) {
+        root.stays = finger != root.down;
+    }
+
+    /// The second finger is on something that isn't a key.
+    public function clear() {
+        root.stays = false;
+    }
+}
+
+component Keyboard inherits Rectangle {
+    in property <[string]> top;
+    in property <[string]> middle;
+    in property <[string]> bottom;
+    in property <KeyboardLayer> layer;
+    in property <KeyboardShift> shift;
+    in property <bool> possible;
+    callback type(string);
+    callback press(SpecialKey);
+    callback connect();
+
+    height: 392px;
+
+    for key[n] in root.top: Key {
+        x: 10px + n * 101px;
+        y: 0;
+        width: 95px;
+        label: key;
+        act => { root.type(key); }
+    }
+
+    for key[n] in root.middle: Key {
+        x: (parent.width - root.middle.length * 101px + 6px) / 2 + n * 101px;
+        y: 100px;
+        width: 95px;
+        label: key;
+        act => { root.type(key); }
+    }
+
+    Key {
+        x: 10px;
+        y: 200px;
+        width: 145px;
+        special: true;
+        selected: root.layer == KeyboardLayer.letters && root.shift != KeyboardShift.off;
+        font-size: 26px;
+        label: root.layer == KeyboardLayer.numbers ? "[ ] { }"
+            : root.layer == KeyboardLayer.symbols ? "123"
+            : root.shift == KeyboardShift.locked ? "CAPS" : "";
+        act => {
+            root.press(root.layer == KeyboardLayer.numbers ? SpecialKey.symbols
+                : root.layer == KeyboardLayer.symbols ? SpecialKey.numbers : SpecialKey.shift);
+        }
+
+        // An arrow upwards.
+        if root.layer == KeyboardLayer.letters && root.shift != KeyboardShift.locked: Path {
+            width: 40px;
+            height: 40px;
+            viewbox-width: 40;
+            viewbox-height: 40;
+            commands: "M 20 2 L 38 21 L 28 21 L 28 37 L 12 37 L 12 21 L 2 21 Z";
+            fill: root.shift == KeyboardShift.off ? Theme.text : Theme.main-text;
+        }
+    }
+
+    for key[n] in root.bottom: Key {
+        x: 161px + n * 101px;
+        y: 200px;
+        width: 95px;
+        label: key;
+        act => { root.type(key); }
+    }
+
+    delete := Key {
+        x: 868px;
+        y: 200px;
+        width: 146px;
+        special: true;
+        repeats: true;
+        act => { root.press(SpecialKey.delete); }
+
+        // An arrow to the left with a cross.
+        Path {
+            width: 52px;
+            height: 36px;
+            viewbox-width: 52;
+            viewbox-height: 36;
+            commands: "M 0 18 L 16 0 L 52 0 L 52 36 L 16 36 Z";
+            fill: delete.text-color;
+        }
+
+        Path {
+            x: parent.width / 2 - 4px;
+            width: 16px;
+            height: 16px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: "M 0 0 L 16 16 M 16 0 L 0 16";
+            stroke: delete.text-color == Theme.text ? Theme.bar : Theme.main;
+            stroke-width: 4px;
+        }
+    }
+
+    Key {
+        x: 10px;
+        y: 300px;
+        width: 145px;
+        special: true;
+        font-size: 30px;
+        label: root.layer == KeyboardLayer.letters ? "123" : "abc";
+        act => {
+            root.press(root.layer == KeyboardLayer.letters ? SpecialKey.numbers : SpecialKey.letters);
+        }
+    }
+
+    Key {
+        x: 161px;
+        y: 300px;
+        width: 549px;
+        font-size: 28px;
+        label: "Space";
+        act => { root.type(" "); }
+    }
+
+    Button {
+        x: 716px;
+        y: 300px;
+        width: 298px;
+        height: 92px;
+        main: true;
+        enabled: root.possible;
+        label: "Connect";
+        font-size: 32px;
+        pressed => { Fingers.clear(); }
+        clicked => { root.connect(); }
+    }
+}
+
+export component PasswordPage inherits Page {
+    in property <string> name;
+    /// What was typed, or a dot for each character.
+    in property <string> shown;
+    in property <bool> readable;
+    in property <bool> possible;
+    in property <string> hint;
+    /// Why the last attempt failed.
+    in property <string> message;
+    in property <bool> connecting;
+    in property <[string]> top;
+    in property <[string]> middle;
+    in property <[string]> bottom;
+    in property <KeyboardLayer> layer;
+    in property <KeyboardShift> shift;
+    callback type(string);
+    callback press(SpecialKey);
+    callback show(bool);
+    callback connect();
+    callback cancel();
+
+    title: "Wi-Fi password";
+    init => { Fingers.clear(); }
+
+    // Everything under the title that isn't a button.
+    TouchArea {
+        y: 72px;
+        height: parent.height - 72px;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                Touches.count += 1;
+                Fingers.clear();
+            }
+        }
+    }
+
+    Rectangle {
+        x: 10px;
+        y: 80px;
+        width: 834px;
+        height: 64px;
+        border-radius: 10px;
+        border-width: 2px;
+        border-color: Theme.quiet;
+        background: Theme.bar;
+
+        Rectangle {
+            x: 16px;
+            width: parent.width - 32px;
+            height: 100%;
+            clip: true;
+
+            // The end stays in view.
+            typed := Text {
+                x: min(0px, parent.width - self.width - 6px);
+                text: root.shown;
+                color: Theme.text;
+                font-size: 32px;
+            }
+
+            if !root.connecting: Rectangle {
+                x: typed.x + typed.width + 2px;
+                width: 3px;
+                height: 40px;
+                background: Theme.arrow;
+            }
+        }
+    }
+
+    Button {
+        x: 854px;
+        y: 80px;
+        width: 160px;
+        height: 64px;
+        label: root.readable ? "Hide" : "Show";
+        pressed => { Fingers.clear(); }
+        clicked => { root.show(!root.readable); }
+    }
+
+    Text {
+        x: 26px;
+        y: 148px;
+        width: 972px;
+        height: 48px;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.connecting ? ""
+            : root.message != "" ? root.message
+            : root.hint != "" ? root.hint
+            : "Password for " + root.name;
+        color: root.message != "" ? Theme.text : Theme.quiet;
+        font-size: 24px;
+    }
+
+    if !root.connecting: Keyboard {
+        x: 0;
+        y: 200px;
+        width: 100%;
+        top: root.top;
+        middle: root.middle;
+        bottom: root.bottom;
+        layer: root.layer;
+        shift: root.shift;
+        possible: root.possible;
+        type(key) => { root.type(key); }
+        press(key) => { root.press(key); }
+        connect => { root.connect(); }
+    }
+
+    if root.connecting: Text {
+        y: 232px;
+        width: 900px;
+        horizontal-alignment: center;
+        overflow: elide;
+        text: "Connecting to " + root.name + "…";
+        color: Theme.text;
+        font-size: 34px;
+        font-weight: 600;
+    }
+
+    // Not where Connect was, in case somebody taps twice.
+    if root.connecting: Button {
+        y: 324px;
+        width: 360px;
+        height: 112px;
+        label: "Cancel";
+        font-size: 34px;
+        clicked => { root.cancel(); }
+    }
+}

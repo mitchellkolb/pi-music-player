@@ -1,6 +1,6 @@
 [package]
 name = "pi-music-player"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 fastrand = "2.5.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+libc = "0.2.192"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -36,6 +37,10 @@ slint = { version = "1.19.1", default-features = false, features = [
     "renderer-software",
 ] }
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+
+# Only for the test with two fingers. Always the same version as slint.
+[dev-dependencies]
+i-slint-core = "=1.19.1"
 
 [build-dependencies]
 slint-build = "1.19.1"

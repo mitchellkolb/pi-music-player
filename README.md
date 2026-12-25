@@ -34,10 +34,24 @@ The volume slider sets the system's volume of the output in use, up to 100% for 
 for anything else, because more can distort. Wired and Bluetooth outputs each keep their own
 level.
 
+## Wi-Fi and clock
+
+Settings → Wi-Fi lists the networks in reach and joins them through NetworkManager. The Pi's user
+must be allowed to control it, which membership in the `netdev` group usually gives. A network is
+only saved once it has worked; when an attempt fails, the player removes what it tried and returns
+to the network from before. It can forget the networks that it saved itself, but never changes or
+removes others, such as the one from Raspberry Pi Imager. Networks that need a user name (WPA
+Enterprise) and outdated ones (WEP) are shown, but can't be joined.
+
+The clock stays hidden until the Pi has got the time from the internet since it was started,
+because it has no battery for its own clock. It uses the Pi's time zone.
+
 ## Develop on the Mac
 
 - `PI_MUSIC_SONGS=/path/to/songs cargo run` opens the player in a window. There is no sound on
-  the Mac, only on the Pi, and the Bluetooth speakers there are imaginary.
+  the Mac, only on the Pi, and the Bluetooth speakers and Wi-Fi networks there are imaginary.
+  Those networks have the password `password`.
+- `PI_MUSIC_WIFI=wlan1` on the Pi chooses another Wi-Fi adapter, for tests with virtual ones.
 - `cargo test` runs the tests.
 - `scripts/deploy-pi.sh` builds the working copy and installs it on a Pi you can reach over SSH.
   Run `scripts/sync-pi-libs.sh` once first, and `rustup component add llvm-tools`.
@@ -45,8 +59,8 @@ level.
 ## Release an update
 
 1. Change `version` in `Cargo.toml`, run `cargo build`, and commit.
-2. Tag that commit with the same version, for example `git tag v0.5.0`.
-3. Push both: `git push origin main v0.5.0`.
+2. Tag that commit with the same version, for example `git tag v0.6.0`.
+3. Push both: `git push origin main v0.6.0`.
 
 GitHub Actions tests, builds and publishes it. Players then get it from their Update button.
 
