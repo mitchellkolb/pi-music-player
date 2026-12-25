@@ -1,18 +1,30 @@
-import { Theme, Button, Page, Row, Touches } from "widgets.slint";
+import { Theme, Button, Page, Row, Switch, Touches } from "widgets.slint";
 import { PlayerScreen } from "player.slint";
+import { BluetoothPage, BluetoothSpeaker, SpeakerPage } from "speaker.slint";
 
-export enum Screen { player, settings, update }
+export { BluetoothSpeaker }
+
+export enum Screen { player, settings, speaker, bluetooth, update }
 
 component SettingsList inherits Page {
     in property <string> version;
     in property <bool> shuffle;
+    in property <string> output;
     callback toggle-shuffle();
+    callback open-speaker();
     callback open-update();
 
     title: "Settings";
 
     Row {
         y: 104px;
+        name: "Speaker";
+        value: root.output;
+        clicked => { root.open-speaker(); }
+    }
+
+    Row {
+        y: 208px;
         name: "Shuffle";
         clicked => { root.toggle-shuffle(); }
 
@@ -25,26 +37,14 @@ component SettingsList inherits Page {
             font-size: 24px;
         }
 
-        // A switch.
-        Rectangle {
+        Switch {
             x: 832px;
-            width: 100px;
-            height: 52px;
-            border-radius: 26px;
-            background: root.shuffle ? Theme.main : Theme.background;
-
-            Rectangle {
-                x: root.shuffle ? 54px : 6px;
-                width: 40px;
-                height: 40px;
-                border-radius: 20px;
-                background: root.shuffle ? Theme.main-text : Theme.quiet;
-            }
+            on: root.shuffle;
         }
     }
 
     Row {
-        y: 208px;
+        y: 312px;
         name: "Software update";
         value: "Version " + root.version;
         clicked => { root.open-update(); }
@@ -145,6 +145,28 @@ export component App inherits Window {
     callback choose-shuffle(bool);
     callback choose-volume(float);
 
+    in property <bool> bluetooth-chosen;
+    /// Whether the music goes to a Bluetooth speaker now.
+    in property <bool> speaker-in-use;
+    /// Bluetooth was chosen, but the speaker isn't there.
+    in property <bool> speaker-missing;
+    in property <string> speaker-name;
+    in property <bool> has-bluetooth;
+    in property <bool> bluetooth-on;
+    in property <bool> searching;
+    in property <int> visible-minutes;
+    in property <string> bluetooth-message;
+    in property <[BluetoothSpeaker]> speakers;
+    /// Somebody waits for a speaker.
+    in property <bool> bluetooth-busy;
+    callback choose-output(bool);
+    callback switch-bluetooth(bool);
+    callback search-speakers(bool);
+    callback be-visible(bool);
+    callback connect-speaker(string);
+    callback disconnect-speaker(string);
+    callback leave-bluetooth();
+
     /// An answer to something that was tapped. It goes away by itself.
     property <string> message;
 
@@ -193,6 +215,8 @@ export component App inherits Window {
         liked-list: root.liked-list;
         volume <=> root.volume;
         unsaved: root.unsaved;
+        bluetooth: root.speaker-in-use || root.speaker-missing;
+        speaker-missing: root.speaker-missing;
         like => { root.like(root.song); }
         dislike => { root.dislike(root.song); }
         undo => {
@@ -212,12 +236,43 @@ export component App inherits Window {
         height: 100%;
         version: root.version;
         shuffle: root.shuffle;
+        output: !root.bluetooth-chosen ? "Wired"
+            : root.speaker-missing ? "Speaker not connected" : "Bluetooth";
         toggle-shuffle => {
             root.shuffle = !root.shuffle;
             root.choose-shuffle(root.shuffle);
         }
         back => { root.screen = Screen.player; }
+        open-speaker => { root.screen = Screen.speaker; }
         open-update => { root.screen = Screen.update; }
+    }
+
+    if root.screen == Screen.speaker: SpeakerPage {
+        width: 100%;
+        height: 100%;
+        bluetooth: root.bluetooth-chosen;
+        missing: root.speaker-missing;
+        speaker: root.speaker-name;
+        choose(bluetooth) => { root.choose-output(bluetooth); }
+        open-bluetooth => { root.screen = Screen.bluetooth; }
+        back => { root.screen = Screen.settings; }
+    }
+
+    if root.screen == Screen.bluetooth: BluetoothPage {
+        width: 100%;
+        height: 100%;
+        available: root.has-bluetooth;
+        on: root.bluetooth-on;
+        searching: root.searching;
+        visible-minutes: root.visible-minutes;
+        message: root.bluetooth-message;
+        speakers: root.speakers;
+        switch(on) => { root.switch-bluetooth(on); }
+        search(on) => { root.search-speakers(on); }
+        be-visible(on) => { root.be-visible(on); }
+        connect(path) => { root.connect-speaker(path); }
+        disconnect(path) => { root.disconnect-speaker(path); }
+        back => { root.screen = Screen.speaker; }
     }
 
     if root.screen == Screen.update: UpdatePage {
@@ -232,13 +287,17 @@ export component App inherits Window {
         back => { root.screen = Screen.settings; }
     }
 
-    // Settings that nobody is using go back to the player, except during an update.
+    // Settings that nobody is using go back to the player, but not while somebody waits for an
+    // update or a speaker.
     property <int> touches: Touches.count;
     changed touches => { leave-settings.restart(); }
-    changed screen => { leave-settings.restart(); }
+    changed screen => {
+        leave-settings.restart();
+        if root.screen != Screen.bluetooth { root.leave-bluetooth(); }
+    }
     leave-settings := Timer {
         interval: 120s;
-        running: root.screen != Screen.player && !root.updating;
+        running: root.screen != Screen.player && !root.updating && !root.bluetooth-busy;
         triggered => { root.screen = Screen.player; }
     }
 }

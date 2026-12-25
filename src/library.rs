@@ -4,6 +4,7 @@
 //! about them can be read again, but likes, dislikes and settings exist nowhere else.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     error::Error,
     fs, io,
@@ -15,6 +16,7 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
 use crate::{
+    chooser::Saved,
     playlist::{Entry, List, Tap},
     song::{self, Details},
     volume::{Kind, Levels},
@@ -54,10 +56,12 @@ pub struct Library {
     database: Connection,
     /// False while the database only exists in memory, because the disk doesn't work.
     on_disk: bool,
+    /// False while nobody knows what the settings on the disk are.
+    settings_known: bool,
 }
 
 /// Something to remember.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// `None` forgets that the song was ever tapped.
     Tap(PathBuf, Option<Tap>),
@@ -65,13 +69,19 @@ pub enum Change {
     Shuffle(bool),
     /// Where the volume slider is for one kind of output, from 0 to 1.
     Volume(Kind, f32),
+    Output(Kind),
+    /// The address of the Bluetooth speaker to use.
+    Speaker(String),
+    /// Whether Bluetooth is switched on.
+    Bluetooth(bool),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub list: List,
     pub shuffle: bool,
     pub volume: Levels,
+    pub sound: Saved,
 }
 
 /// What a look at the music folder found.
@@ -85,13 +95,20 @@ impl Library {
     /// Opens the database. Music must play even when that fails, so without a usable disk the
     /// library is kept in memory, with whatever can still be read from the disk.
     pub fn open(folder: PathBuf, file: PathBuf) -> rusqlite::Result<Self> {
+        let mut settings_known = true;
         let (database, on_disk) = match open_file(&file) {
             Ok(database) => (database, true),
             Err(error) => {
                 eprintln!("library: keeping it in memory, {error}");
                 let database = match read_only(&file) {
-                    Ok(file) => in_memory(&file)?,
-                    Err(_) => connect(Path::new(":memory:"))?,
+                    Ok(file) => {
+                        settings_known = can_read_settings(&file);
+                        in_memory(&file)?
+                    }
+                    Err(_) => {
+                        settings_known = false;
+                        connect(Path::new(":memory:"))?
+                    }
                 };
                 (database, false)
             }
@@ -101,6 +118,7 @@ impl Library {
             file,
             database,
             on_disk,
+            settings_known,
         })
     }
 
@@ -112,6 +130,7 @@ impl Library {
     pub fn reopen(&mut self) -> Result<(), Box<dyn Error>> {
         self.database = open_file(&self.file)?;
         self.on_disk = true;
+        self.settings_known = true;
         Ok(())
     }
 
@@ -198,6 +217,7 @@ impl Library {
     }
 
     pub fn settings(&self) -> Settings {
+        let unreadable = Cell::new(!self.settings_known);
         let get = |name| -> Option<String> {
             self.database
                 .query_row("SELECT value FROM settings WHERE name = ?", [name], |row| {
@@ -206,6 +226,7 @@ impl Library {
                 .optional()
                 .unwrap_or_else(|error| {
                     eprintln!("library: the setting {name} can't be read: {error}");
+                    unreadable.set(true);
                     None
                 })
         };
@@ -223,6 +244,16 @@ impl Library {
             volume: Levels {
                 wired: volume("volume wired"),
                 bluetooth: volume("volume bluetooth"),
+            },
+            sound: Saved {
+                output: match get("output").as_deref() {
+                    Some("wired") => Some(Kind::Wired),
+                    Some("bluetooth") => Some(Kind::Bluetooth),
+                    _ => None,
+                },
+                speaker: get("speaker"),
+                bluetooth: get("bluetooth").map(|value| value != "off"),
+                unreadable: unreadable.get(),
             },
         }
     }
@@ -250,6 +281,10 @@ impl Library {
                 Change::Shuffle(on) => ("shuffle", if *on { "on" } else { "off" }.into()),
                 Change::Volume(Kind::Wired, level) => ("volume wired", level.to_string()),
                 Change::Volume(Kind::Bluetooth, level) => ("volume bluetooth", level.to_string()),
+                Change::Output(Kind::Wired) => ("output", "wired".into()),
+                Change::Output(Kind::Bluetooth) => ("output", "bluetooth".into()),
+                Change::Speaker(address) => ("speaker", address.clone()),
+                Change::Bluetooth(on) => ("bluetooth", if *on { "on" } else { "off" }.into()),
             };
             all.execute(
                 "INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)",
@@ -376,6 +411,12 @@ fn in_memory(from: &Connection) -> rusqlite::Result<Connection> {
     let database = connect(Path::new(":memory:"))?;
     copy_choices(from, &database)?;
     Ok(database)
+}
+
+/// Whether every setting can be read, so that one that isn't there was never made.
+fn can_read_settings(file: &Connection) -> bool {
+    let sql = "SELECT count(value) FROM settings NOT INDEXED WHERE length(name || value) > 0";
+    file.query_row(sql, [], |_| Ok(())).is_ok()
 }
 
 /// Copies likes, dislikes and settings, as far as they can be read. An error means that they
@@ -670,6 +711,157 @@ mod tests {
             .query_row("SELECT id FROM songs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(id, 70);
+    }
+
+    /// What version 0.4.0 did, on top of that. Says which taps and settings it found, and then
+    /// saves these.
+    fn run_0_4_0(
+        database: &mut Connection,
+        taps: [(&str, &str); 2],
+        settings: [(&str, &str); 4],
+    ) -> (Vec<Option<String>>, Vec<Option<String>>) {
+        run_old_version(database);
+        database
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS taps (
+                    file TEXT PRIMARY KEY, choice TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS settings (
+                    name TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .unwrap();
+        let sql = "SELECT file, title, artist, choice FROM songs LEFT JOIN taps USING (file)
+                   WHERE NOT missing";
+        let found_taps = database
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let found_settings = settings.map(|(name, _)| {
+            let sql = "SELECT value FROM settings WHERE name = ?";
+            database
+                .query_row(sql, [name], |row| row.get(0))
+                .optional()
+                .unwrap()
+        });
+        let change = database.transaction().unwrap();
+        for (file, choice) in taps {
+            if choice.is_empty() {
+                let sql = "DELETE FROM taps WHERE file = ?";
+                change.execute(sql, [file]).unwrap();
+            } else {
+                let sql = "INSERT OR REPLACE INTO taps (file, choice) VALUES (?, ?)";
+                change.execute(sql, [file, choice]).unwrap();
+            }
+        }
+        for (name, value) in settings {
+            let sql = "INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)";
+            change.execute(sql, [name, value]).unwrap();
+        }
+        change.commit().unwrap();
+        (found_taps, found_settings.into())
+    }
+
+    #[test]
+    fn choices_survive_going_back_to_0_4_0_and_forward_again() {
+        let folder = Folder::new("library-0-4-0");
+        folder.write("a.mp3", &Mp3::new().tags("One", "Ann", "").build());
+        let file = folder.path().join("library.db");
+        let first = [
+            ("list", "liked"),
+            ("shuffle", "off"),
+            ("volume wired", "0.25"),
+            ("volume bluetooth", "0.4"),
+        ];
+        let taps_then = [("a.mp3", "liked"), ("b.mp3", "")];
+        run_0_4_0(&mut Connection::open(&file).unwrap(), taps_then, first);
+
+        let old = Settings {
+            list: List::Liked,
+            shuffle: false,
+            volume: Levels {
+                wired: Some(0.25),
+                bluetooth: Some(0.4),
+            },
+            sound: Saved::default(),
+        };
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        assert_eq!(library.settings(), old);
+        assert_eq!(taps(&library), [Some(Tap::Liked)]);
+        library
+            .save(&[
+                Change::Output(Kind::Wired),
+                Change::Speaker("AA:BB".into()),
+                Change::Bluetooth(false),
+            ])
+            .unwrap();
+        drop(library);
+
+        // Going back, everything is still there. Then somebody changes all of it.
+        let second = [
+            ("list", "all"),
+            ("shuffle", "on"),
+            ("volume wired", "0.5"),
+            ("volume bluetooth", "0.75"),
+        ];
+        let taps_now = [("a.mp3", "disliked"), ("b.mp3", "")];
+        let mut database = Connection::open(&file).unwrap();
+        let (found_taps, found_settings) = run_0_4_0(&mut database, taps_now, second);
+        drop(database);
+        assert_eq!(found_taps, [Some("liked".into())]);
+        assert_eq!(found_settings, first.map(|(_, value)| Some(value.into())));
+
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        library.read_details().unwrap();
+        let new = Settings {
+            list: List::All,
+            shuffle: true,
+            volume: Levels {
+                wired: Some(0.5),
+                bluetooth: Some(0.75),
+            },
+            sound: Saved {
+                output: Some(Kind::Wired),
+                speaker: Some("AA:BB".into()),
+                bluetooth: Some(false),
+                unreadable: false,
+            },
+        };
+        assert_eq!(library.settings(), new);
+        assert_eq!(taps(&library), [Some(Tap::Disliked)]);
+        assert_eq!(rows(&library), [row("a.mp3", "One", "Ann", "")]);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_not_taken_for_missing_ones() {
+        let folder = Folder::new("library-unreadable");
+        let file = folder.path().join("library.db");
+        // Not even a file.
+        fs::create_dir(&file).unwrap();
+        let mut library = open(&folder);
+        assert!(!library.on_disk());
+        assert!(library.settings().sound.unreadable);
+        fs::remove_dir(&file).unwrap();
+        library.reopen().unwrap();
+        assert_eq!(library.settings().sound, Saved::default());
+        library.save(&[Change::Output(Kind::Wired)]).unwrap();
+        drop(library);
+
+        // Something in the way of repairing it, but the settings are fine.
+        damage(&folder, "songs");
+        fs::create_dir(folder.path().join("library.db.new")).unwrap();
+        let library = open(&folder);
+        assert!(!library.on_disk());
+        assert!(!library.settings().sound.unreadable);
+        assert_eq!(library.settings().sound.output, Some(Kind::Wired));
+        drop(library);
+        // Now they aren't.
+        damage(&folder, "settings");
+        let library = open(&folder);
+        assert!(library.settings().sound.unreadable);
     }
 
     #[test]

@@ -17,15 +17,27 @@ Likes, dislikes and settings are only in that database, so back it up if they ma
 damaged one is set aside as `library.db.damaged` and replaced, with every choice that can still
 be read.
 
+## Sound
+
 Sound goes to the system's default output through PipeWire's PulseAudio service
-(`pipewire-pulse`), so the player follows when that changes. The volume slider sets the
-system's volume of that output, up to 100% for Bluetooth and 85% for anything else, because
-more can distort. Wired and Bluetooth outputs each keep their own level.
+(`pipewire-pulse`). Settings → Speaker chooses between the headphone jack and Bluetooth by
+changing that default, so everything on the Pi follows. HDMI is never chosen. The choice is
+remembered: with Wired, a speaker that connects doesn't take the music away; with Bluetooth, the
+player keeps looking for the speaker, and the headphone jack plays until it is back.
+
+Speakers are paired and connected through BlueZ. The Pi's user must be allowed to talk to it over
+D-Bus, which is the default. Nothing can pair with the player unless somebody has just asked for
+it on the screen. A pairing is only removed when the speaker itself has lost it and somebody has
+just pressed Connect; the player then searches for the speaker to pair it again.
+
+The volume slider sets the system's volume of the output in use, up to 100% for Bluetooth and 85%
+for anything else, because more can distort. Wired and Bluetooth outputs each keep their own
+level.
 
 ## Develop on the Mac
 
 - `PI_MUSIC_SONGS=/path/to/songs cargo run` opens the player in a window. There is no sound on
-  the Mac, only on the Pi.
+  the Mac, only on the Pi, and the Bluetooth speakers there are imaginary.
 - `cargo test` runs the tests.
 - `scripts/deploy-pi.sh` builds the working copy and installs it on a Pi you can reach over SSH.
   Run `scripts/sync-pi-libs.sh` once first, and `rustup component add llvm-tools`.
@@ -33,8 +45,8 @@ more can distort. Wired and Bluetooth outputs each keep their own level.
 ## Release an update
 
 1. Change `version` in `Cargo.toml`, run `cargo build`, and commit.
-2. Tag that commit with the same version, for example `git tag v0.4.0`.
-3. Push both: `git push origin main v0.4.0`.
+2. Tag that commit with the same version, for example `git tag v0.5.0`.
+3. Push both: `git push origin main v0.5.0`.
 
 GitHub Actions tests, builds and publishes it. Players then get it from their Update button.
 

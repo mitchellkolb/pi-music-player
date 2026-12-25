@@ -1,9 +1,14 @@
 mod audio;
+mod bluetooth;
+mod chooser;
 mod keeper;
 mod library;
 mod player;
 mod playlist;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod song;
+mod speaker;
 mod systemd;
 #[cfg(test)]
 mod testing;
@@ -24,8 +29,10 @@ use keeper::News;
 use player::{Event, Notice};
 use playlist::List;
 use semver::Version;
-use slint::{Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
+use slint::{Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
+use speaker::Press;
 use update::{Outcome, Store};
+use volume::Kind;
 
 slint::include_modules!();
 
@@ -125,7 +132,8 @@ fn start_music(app: &App) {
     let show_event = move |event| {
         let _ = weak.upgrade_in_event_loop(show(event));
     };
-    let controls = player::start(audio::open, show_event, save);
+    let controls = player::start(audio::open, show_event, save.clone());
+    let speaker = start_speaker(app, save);
 
     let buttons = controls.clone();
     app.on_previous(move || buttons.previous());
@@ -154,6 +162,7 @@ fn start_music(app: &App) {
             News::Settings(settings) => {
                 controls.start_with(settings.list, settings.shuffle);
                 volume.start_with(settings.volume);
+                speaker.start_with(settings.sound);
             }
             News::Songs(songs) => controls.songs(songs),
             News::Saved(saved) => {
@@ -164,6 +173,75 @@ fn start_music(app: &App) {
             eprintln!("library: {error}");
         }
     });
+}
+
+/// Connects the Speaker pages to the part that chooses the output.
+fn start_speaker(app: &App, save: mpsc::Sender<library::Change>) -> speaker::Speaker {
+    app.set_speakers(ModelRc::new(VecModel::<BluetoothSpeaker>::default()));
+    let weak = app.as_weak();
+    let show = move |view: &chooser::View| {
+        let view = view.clone();
+        let _ = weak.upgrade_in_event_loop(move |app| show_speaker(&app, view));
+    };
+    let speaker = speaker::start(show, save);
+
+    let buttons = speaker.clone();
+    app.on_choose_output(move |bluetooth| {
+        let kind = if bluetooth {
+            Kind::Bluetooth
+        } else {
+            Kind::Wired
+        };
+        buttons.press(Press::Output(kind));
+    });
+    let buttons = speaker.clone();
+    app.on_switch_bluetooth(move |on| buttons.press(Press::Bluetooth(on)));
+    let buttons = speaker.clone();
+    app.on_search_speakers(move |on| buttons.press(Press::Search(on)));
+    let buttons = speaker.clone();
+    app.on_be_visible(move |on| buttons.press(Press::Visible(on)));
+    let buttons = speaker.clone();
+    app.on_connect_speaker(move |path| buttons.press(Press::Connect(path.into())));
+    let buttons = speaker.clone();
+    app.on_disconnect_speaker(move |path| buttons.press(Press::Disconnect(path.into())));
+    let buttons = speaker.clone();
+    app.on_leave_bluetooth(move || buttons.press(Press::Leave));
+    speaker
+}
+
+fn show_speaker(app: &App, view: chooser::View) {
+    app.set_bluetooth_chosen(view.bluetooth_chosen);
+    app.set_speaker_in_use(view.speaker_in_use);
+    app.set_speaker_missing(view.missing);
+    app.set_speaker_name(view.speaker.into());
+    app.set_has_bluetooth(view.has_bluetooth);
+    app.set_bluetooth_on(view.bluetooth_on);
+    app.set_searching(view.searching);
+    app.set_visible_minutes(view.visible.map_or(0, |minutes| minutes as i32));
+    app.set_bluetooth_message(view.message.into());
+    app.set_bluetooth_busy(view.busy);
+    let rows = app.get_speakers();
+    let Some(rows) = rows.as_any().downcast_ref::<VecModel<BluetoothSpeaker>>() else {
+        return;
+    };
+    // Only what is different, because a row that is replaced loses the finger on it.
+    while rows.row_count() > view.speakers.len() {
+        rows.remove(rows.row_count() - 1);
+    }
+    for (n, row) in view.speakers.into_iter().enumerate() {
+        let row = BluetoothSpeaker {
+            path: row.path.into(),
+            name: row.name.into(),
+            state: row.state.into(),
+            connected: row.connected,
+            busy: row.busy,
+        };
+        match rows.row_data(n) {
+            None => rows.push(row),
+            Some(old) if old != row => rows.set_row_data(n, row),
+            Some(_) => {}
+        }
+    }
 }
 
 /// Prepares what the screen should show. Pictures are decoded here, on the player's thread,

@@ -107,7 +107,7 @@ impl Volume {
 /// `show` is told where the slider belongs when that changes by itself.
 pub fn start(show: impl FnMut(f32) + Send + 'static, save: Sender<Change>) -> Volume {
     #[cfg(target_os = "linux")]
-    let connect = pulse::connect;
+    let connect = system::connect;
     #[cfg(not(target_os = "linux"))]
     let connect = silent::connect;
     start_on(connect, show, save)
@@ -353,68 +353,34 @@ impl Dial {
     }
 }
 
-/// Talks to PipeWire through its PulseAudio service, like `audio` does. The library's own
-/// client can't set volumes, so this uses the messages underneath it.
+/// Asks PipeWire through its PulseAudio service.
 #[cfg(target_os = "linux")]
-mod pulse {
-    use std::{
-        io::{self, BufReader},
-        net::Shutdown,
-        os::unix::net::UnixStream,
-        sync::mpsc::Sender,
-        thread::{self, JoinHandle},
-        time::Duration,
-    };
+mod system {
+    use std::{io, sync::mpsc::Sender};
 
     use pulseaudio::protocol::{
-        self, ChannelVolume, Command as Message, CommandReply, Prop, ProtocolError,
-        SubscriptionMask, Volume,
+        self, ChannelVolume, Command as Message, Prop, SubscriptionMask, Volume,
     };
 
     use super::{Command, Kind, Mixer, Output};
-
-    const PATIENCE: Duration = Duration::from_secs(4);
-
-    pub struct Pulse {
-        requests: Connection,
-        events: UnixStream,
-        listener: JoinHandle<()>,
-    }
+    use crate::pulse::Pulse;
 
     pub fn connect(look: &Sender<Command>) -> io::Result<Pulse> {
-        let requests = Connection::open()?;
-        let mut events = Connection::open()?;
-        events.tell(&Message::Subscribe(
-            SubscriptionMask::SINK | SubscriptionMask::SERVER,
-        ))?;
-        let stream = events.socket.get_ref().try_clone()?;
-        stream.set_read_timeout(None)?;
         let look = look.clone();
-        // Ends when `Pulse` is dropped. Nothing after this can fail.
-        let listener = thread::spawn(move || {
-            while protocol::read_command_message(&mut events.socket, events.version).is_ok()
-                && look.send(Command::Look).is_ok()
-            {}
-            let _ = look.send(Command::Look);
-        });
-        Ok(Pulse {
-            requests,
-            events: stream,
-            listener,
-        })
+        Pulse::open(
+            c"Pi Music Player volume",
+            SubscriptionMask::SINK | SubscriptionMask::SERVER,
+            move || look.send(Command::Look).is_ok(),
+        )
     }
 
     impl Mixer for Pulse {
         fn output(&mut self) -> io::Result<Output> {
-            if self.listener.is_finished() {
-                return Err(io::Error::other("the audio system closed the connection"));
-            }
             let info: protocol::SinkInfo =
-                self.requests
-                    .ask(&Message::GetSinkInfo(protocol::GetSinkInfo {
-                        index: None,
-                        name: Some(protocol::DEFAULT_SINK.into()),
-                    }))?;
+                self.ask(&Message::GetSinkInfo(protocol::GetSinkInfo {
+                    index: None,
+                    name: Some(protocol::DEFAULT_SINK.into()),
+                }))?;
             let channels = info.cvolume.channels();
             let loudest = channels.iter().map(Volume::as_u32).max().unwrap_or(0);
             let api = info.props.get(Prop::DeviceApi).unwrap_or_default();
@@ -436,77 +402,12 @@ mod pulse {
             for _ in 0..output.channels {
                 volume.push(Volume::from_u32_clamped(level));
             }
-            self.requests
-                .tell(&Message::SetSinkVolume(protocol::SetDeviceVolumeParams {
-                    device_index: Some(output.index),
-                    device_name: None,
-                    volume,
-                }))
+            self.tell(&Message::SetSinkVolume(protocol::SetDeviceVolumeParams {
+                device_index: Some(output.index),
+                device_name: None,
+                volume,
+            }))
         }
-    }
-
-    impl Drop for Pulse {
-        fn drop(&mut self) {
-            // Ends the listener.
-            let _ = self.events.shutdown(Shutdown::Both);
-        }
-    }
-
-    struct Connection {
-        socket: BufReader<UnixStream>,
-        version: u16,
-        sent: u32,
-    }
-
-    impl Connection {
-        fn open() -> io::Result<Self> {
-            let path = pulseaudio::socket_path_from_env()
-                .ok_or_else(|| io::Error::other("the audio system is not running"))?;
-            let socket = UnixStream::connect(path)?;
-            socket.set_read_timeout(Some(PATIENCE))?;
-            socket.set_write_timeout(Some(PATIENCE))?;
-            let mut connection = Self {
-                socket: BufReader::new(socket),
-                version: protocol::MAX_VERSION,
-                sent: 0,
-            };
-            let hello: protocol::AuthReply =
-                connection.ask(&Message::Auth(protocol::AuthParams {
-                    version: protocol::MAX_VERSION,
-                    supports_shm: false,
-                    supports_memfd: false,
-                    // PipeWire checks the length, but not what is in it.
-                    cookie: vec![0; 256],
-                }))?;
-            connection.version = hello.version.min(protocol::MAX_VERSION);
-            let mut props = protocol::Props::new();
-            props.set(Prop::ApplicationName, c"Pi Music Player volume");
-            let _: protocol::SetClientNameReply = connection.ask(&Message::SetClientName(props))?;
-            Ok(connection)
-        }
-
-        fn send(&mut self, message: &Message) -> io::Result<()> {
-            self.sent += 1;
-            protocol::write_command_message(self.socket.get_mut(), self.sent, message, self.version)
-                .map_err(failed)
-        }
-
-        fn ask<R: CommandReply>(&mut self, message: &Message) -> io::Result<R> {
-            self.send(message)?;
-            let (_, reply) =
-                protocol::read_reply_message(&mut self.socket, self.version).map_err(failed)?;
-            Ok(reply)
-        }
-
-        fn tell(&mut self, message: &Message) -> io::Result<()> {
-            self.send(message)?;
-            protocol::read_ack_message(&mut self.socket).map_err(failed)?;
-            Ok(())
-        }
-    }
-
-    fn failed(error: ProtocolError) -> io::Error {
-        io::Error::other(error.to_string())
     }
 }
 

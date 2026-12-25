@@ -166,6 +166,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        chooser::Saved,
         playlist::{List, Tap},
         testing::{Folder, Mp3},
         volume::{Kind, Levels},
@@ -217,6 +218,9 @@ mod tests {
         save.send(Change::List(List::Liked)).unwrap();
         save.send(Change::Shuffle(false)).unwrap();
         save.send(Change::Volume(Kind::Bluetooth, 0.35)).unwrap();
+        save.send(Change::Output(Kind::Wired)).unwrap();
+        save.send(Change::Speaker("AA:BB".into())).unwrap();
+        save.send(Change::Bluetooth(false)).unwrap();
         let mut saved = 0;
         loop {
             wait_for(&news, |news| {
@@ -245,7 +249,7 @@ mod tests {
             .unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
         // Killed as soon as it says that everything is saved, as in a power cut.
-        let saved = output.any(|line| line.unwrap() == "saved 9");
+        let saved = output.any(|line| line.unwrap() == "saved 12");
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(saved);
@@ -261,6 +265,12 @@ mod tests {
             volume: Levels {
                 wired: None,
                 bluetooth: Some(0.35),
+            },
+            sound: Saved {
+                output: Some(Kind::Wired),
+                speaker: Some("AA:BB".into()),
+                bluetooth: Some(false),
+                unreadable: false,
             },
         };
         assert_eq!(settings, expected);

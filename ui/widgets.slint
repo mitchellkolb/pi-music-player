@@ -96,6 +96,24 @@ export component Slider inherits Rectangle {
     }
 }
 
+/// Shows whether something is on. Whatever it is a part of gets the taps.
+export component Switch inherits Rectangle {
+    in property <bool> on;
+
+    width: 100px;
+    height: 52px;
+    border-radius: 26px;
+    background: root.on ? Theme.main : Theme.background;
+
+    Rectangle {
+        x: root.on ? 54px : 6px;
+        width: 40px;
+        height: 40px;
+        border-radius: 20px;
+        background: root.on ? Theme.main-text : Theme.quiet;
+    }
+}
+
 /// One line of the settings list.
 export component Row inherits Button {
     in property <string> name;

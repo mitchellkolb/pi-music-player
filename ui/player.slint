@@ -87,6 +87,57 @@ component VolumeButton inherits Button {
     }
 }
 
+/// Where the music goes: headphones for the wired jack, the Bluetooth sign for a speaker. The
+/// sign is crossed out while the chosen speaker is missing.
+component SpeakerIcon inherits Rectangle {
+    in property <bool> bluetooth;
+    in property <bool> missing;
+
+    width: 44px;
+    height: 44px;
+
+    if root.bluetooth: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 44;
+        viewbox-height: 44;
+        commands: "M 12 13 L 32 31 L 22 40 L 22 4 L 32 13 L 12 31";
+        stroke: root.missing ? Theme.quiet : Theme.text;
+        stroke-width: 4px;
+    }
+
+    if root.missing: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 44;
+        viewbox-height: 44;
+        commands: "M 4 40 L 40 4";
+        stroke: Theme.arrow;
+        stroke-width: 5px;
+    }
+
+    if !root.bluetooth: Rectangle {
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 44;
+            viewbox-height: 44;
+            commands: "M 7 26 L 7 21 A 15 15 0 0 1 37 21 L 37 26";
+            stroke: Theme.text;
+            stroke-width: 4px;
+        }
+
+        for right in [false, true]: Rectangle {
+            x: right ? 31px : 3px;
+            y: 23px;
+            width: 10px;
+            height: 17px;
+            border-radius: 4px;
+            background: Theme.text;
+        }
+    }
+}
+
 /// Shown when a song has no artwork.
 component MusicNote inherits Rectangle {
     width: 128px;
@@ -138,6 +189,9 @@ export component PlayerScreen inherits Rectangle {
     in property <bool> liked-list;
     in-out property <float> volume;
     in property <bool> unsaved;
+    /// Whether the music goes to a Bluetooth speaker, or should.
+    in property <bool> bluetooth;
+    in property <bool> speaker-missing;
     callback like();
     callback dislike();
     callback undo();
@@ -161,6 +215,12 @@ export component PlayerScreen inherits Rectangle {
             text: "Offline";
             color: Theme.quiet;
             font-size: 24px;
+        }
+
+        SpeakerIcon {
+            x: 788px;
+            bluetooth: root.bluetooth;
+            missing: root.speaker-missing;
         }
 
         Button {
@@ -211,8 +271,9 @@ export component PlayerScreen inherits Rectangle {
         vertical-alignment: center;
         text: root.unsaved ? "Your choice can't be saved yet"
             : root.undo-offered ? "That song won't play again"
+            : root.speaker-missing ? "Speaker not connected"
             : root.song-title == "" ? "" : "Playing from this device";
-        color: root.unsaved || root.undo-offered ? Theme.text : Theme.quiet;
+        color: root.unsaved || root.undo-offered || root.speaker-missing ? Theme.text : Theme.quiet;
         font-size: 20px;
     }
 

@@ -1,0 +1,266 @@
+import { Theme, Button, Page, Switch } from "widgets.slint";
+
+export struct BluetoothSpeaker {
+    path: string,
+    name: string,
+    state: string,
+    connected: bool,
+    busy: bool,
+}
+
+/// One of the two large choices.
+component Choice inherits Button {
+    in property <string> name;
+    in property <string> about;
+
+    width: 464px;
+    height: 240px;
+
+    Text {
+        y: 64px;
+        text: root.name;
+        color: root.text-color;
+        font-size: 44px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 140px;
+        width: parent.width - 48px;
+        height: 72px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+        text: root.about;
+        color: root.main ? Theme.main-text : Theme.quiet;
+        font-size: 24px;
+    }
+}
+
+export component SpeakerPage inherits Page {
+    in property <bool> bluetooth;
+    in property <bool> missing;
+    in property <string> speaker;
+    callback choose(bool);
+    callback open-bluetooth();
+
+    title: "Speaker";
+
+    Choice {
+        x: 32px;
+        y: 136px;
+        name: "Wired";
+        about: "Headphones or a speaker plugged into the player";
+        main: !root.bluetooth;
+        clicked => { root.choose(false); }
+    }
+
+    Choice {
+        x: 528px;
+        y: 136px;
+        name: "Bluetooth";
+        about: root.speaker != "" ? root.speaker : "A speaker without a cable";
+        main: root.bluetooth;
+        clicked => {
+            root.choose(true);
+            root.open-bluetooth();
+        }
+    }
+
+    Text {
+        y: 424px;
+        width: 960px;
+        horizontal-alignment: center;
+        text: !root.bluetooth ? "Music plays from the headphone jack."
+            : root.missing ? "Speaker not connected. Tap Bluetooth to connect it."
+            : "Tap Bluetooth again to change the speaker.";
+        color: Theme.quiet;
+        font-size: 24px;
+    }
+}
+
+component SwitchButton inherits Button {
+    in property <string> name;
+    in property <string> about;
+    in property <bool> on;
+
+    y: 88px;
+    width: 472px;
+    height: 84px;
+
+    Text {
+        x: 24px;
+        y: root.about == "" ? (parent.height - self.height) / 2 : 10px;
+        text: root.name;
+        color: root.text-color;
+        font-size: 28px;
+        font-weight: 600;
+    }
+
+    if root.about != "": Text {
+        x: 24px;
+        y: 48px;
+        text: root.about;
+        color: Theme.quiet;
+        font-size: 20px;
+    }
+
+    Switch {
+        x: 352px;
+        on: root.on;
+    }
+}
+
+component SpeakerRow inherits Rectangle {
+    in property <BluetoothSpeaker> speaker;
+    callback connect();
+    callback disconnect();
+
+    border-radius: 12px;
+    background: Theme.bar;
+
+    Text {
+        x: 24px;
+        y: 8px;
+        width: 660px;
+        overflow: elide;
+        text: root.speaker.name;
+        color: Theme.text;
+        font-size: 28px;
+        font-weight: 600;
+    }
+
+    Text {
+        x: 24px;
+        y: 48px;
+        width: 660px;
+        overflow: elide;
+        text: root.speaker.state;
+        color: root.speaker.connected ? Theme.artist : Theme.quiet;
+        font-size: 22px;
+    }
+
+    Button {
+        x: 708px;
+        width: 240px;
+        height: 72px;
+        label: root.speaker.connected ? "Disconnect" : "Connect";
+        enabled: !root.speaker.busy;
+        clicked => {
+            if root.speaker.connected { root.disconnect(); } else { root.connect(); }
+        }
+    }
+}
+
+export component BluetoothPage inherits Page {
+    in property <bool> available;
+    in property <bool> on;
+    in property <bool> searching;
+    /// How much longer other devices can find the player. 0 if they can't.
+    in property <int> visible-minutes;
+    in property <string> message;
+    in property <[BluetoothSpeaker]> speakers;
+    callback switch(bool);
+    callback search(bool);
+    callback be-visible(bool);
+    callback connect(string);
+    callback disconnect(string);
+
+    title: "Bluetooth";
+
+    SwitchButton {
+        x: 32px;
+        name: "Bluetooth";
+        on: root.on;
+        enabled: root.available;
+        clicked => { root.switch(!root.on); }
+    }
+
+    if root.on: SwitchButton {
+        x: 520px;
+        name: "Let speakers find me";
+        about: root.visible-minutes == 0 ? "Only some speakers need this"
+            : root.visible-minutes == 1 ? "Ends by itself in 1 minute"
+            : "Ends by itself in " + root.visible-minutes + " minutes";
+        on: root.visible-minutes > 0;
+        clicked => { root.be-visible(root.visible-minutes == 0); }
+    }
+
+    if !root.on: Text {
+        y: 236px;
+        width: 860px;
+        height: 80px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        text: !root.available ? "Bluetooth isn't working at the moment."
+            : root.message != "" ? root.message
+            : "Bluetooth is off. Switch it on to use a speaker.";
+        color: Theme.text;
+        font-size: 28px;
+    }
+
+    if !root.on && root.available: Button {
+        y: 344px;
+        width: 360px;
+        height: 112px;
+        main: true;
+        label: "Switch on";
+        font-size: 34px;
+        clicked => { root.switch(true); }
+    }
+
+    if root.on: Button {
+        x: 32px;
+        y: 188px;
+        width: 304px;
+        height: 80px;
+        main: true;
+        label: root.searching ? "Stop searching" : "Pair";
+        font-size: root.searching ? 28px : 34px;
+        clicked => { root.search(!root.searching); }
+    }
+
+    if root.on: Text {
+        x: 360px;
+        y: 188px;
+        width: 632px;
+        height: 80px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+        text: root.message != "" ? root.message
+            : root.searching ? "Searching… Put the new speaker in pairing mode."
+            : root.speakers.length == 0 ? "No speakers yet. Press Pair to find yours."
+            : "Press Pair to find a new speaker.";
+        color: Theme.text;
+        font-size: 24px;
+    }
+
+    if root.on: list := Flickable {
+        x: 32px;
+        y: 284px;
+        width: 960px;
+        height: 316px;
+        content-height: root.speakers.length * 96px;
+
+        for speaker[n] in root.speakers: SpeakerRow {
+            x: 0;
+            y: n * 96px;
+            width: 960px;
+            height: 88px;
+            speaker: speaker;
+            connect => { root.connect(speaker.path); }
+            disconnect => { root.disconnect(speaker.path); }
+        }
+
+        // Shows that there is more. It moves with the list, so it has to move back.
+        if list.content-height > list.height: Rectangle {
+            x: 954px;
+            y: -list.content-y + (list.height - self.height) * (-list.content-y / (list.content-height - list.height));
+            width: 6px;
+            height: list.height * (list.height / list.content-height);
+            border-radius: 3px;
+            background: Theme.quiet;
+        }
+    }
+}
