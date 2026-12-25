@@ -1,35 +1,53 @@
-import { Theme, Button, Page, Touches } from "widgets.slint";
+import { Theme, Button, Page, Row, Touches } from "widgets.slint";
 import { PlayerScreen } from "player.slint";
 
 export enum Screen { player, settings, update }
 
 component SettingsList inherits Page {
     in property <string> version;
+    in property <bool> shuffle;
+    callback toggle-shuffle();
     callback open-update();
 
     title: "Settings";
 
-    Button {
-        x: 32px;
+    Row {
         y: 104px;
-        width: 960px;
-        height: 88px;
-        clicked => { root.open-update(); }
+        name: "Shuffle";
+        clicked => { root.toggle-shuffle(); }
 
         Text {
-            x: 28px;
-            text: "Software update";
-            color: Theme.text;
-            font-size: 28px;
-            font-weight: 600;
-        }
-
-        Text {
-            x: parent.width - self.width - 28px;
-            text: "Version " + root.version;
+            x: 740px;
+            width: 60px;
+            horizontal-alignment: right;
+            text: root.shuffle ? "On" : "Off";
             color: Theme.quiet;
             font-size: 24px;
         }
+
+        // A switch.
+        Rectangle {
+            x: 832px;
+            width: 100px;
+            height: 52px;
+            border-radius: 26px;
+            background: root.shuffle ? Theme.main : Theme.background;
+
+            Rectangle {
+                x: root.shuffle ? 54px : 6px;
+                width: 40px;
+                height: 40px;
+                border-radius: 20px;
+                background: root.shuffle ? Theme.main-text : Theme.quiet;
+            }
+        }
+    }
+
+    Row {
+        y: 208px;
+        name: "Software update";
+        value: "Version " + root.version;
+        clicked => { root.open-update(); }
     }
 }
 
@@ -100,6 +118,8 @@ export component App inherits Window {
     in property <string> update-message;
     callback update();
 
+    /// The file of the current song. A tap names it, in case the next one has just started.
+    in property <string> song;
     in property <string> song-title;
     in property <string> song-artist;
     in property <string> song-album;
@@ -110,6 +130,45 @@ export component App inherits Window {
     callback previous();
     callback play-pause();
     callback next();
+
+    in property <bool> liked;
+    in-out property <bool> undo-offered;
+    in property <bool> liked-list;
+    in-out property <bool> shuffle: true;
+    in-out property <float> volume;
+    /// Whether a choice could not be saved so far.
+    in property <bool> unsaved;
+    callback like(string);
+    callback dislike(string);
+    callback undo();
+    callback choose-list(bool);
+    callback choose-shuffle(bool);
+    callback choose-volume(float);
+
+    /// An answer to something that was tapped. It goes away by itself.
+    property <string> message;
+
+    public function show-message(text: string) {
+        root.message = text;
+        end-message.restart();
+    }
+
+    public function offer-undo() {
+        root.undo-offered = true;
+        end-undo.restart();
+    }
+
+    end-message := Timer {
+        interval: 6s;
+        running: root.message != "";
+        triggered => { root.message = ""; }
+    }
+
+    end-undo := Timer {
+        interval: 6s;
+        running: root.undo-offered;
+        triggered => { root.undo-offered = false; }
+    }
 
     in-out property <Screen> screen: Screen.player;
 
@@ -128,7 +187,20 @@ export component App inherits Window {
         artwork: root.artwork;
         has-artwork: root.has-artwork;
         playing: root.playing;
-        notice: root.notice;
+        notice: root.message != "" ? root.message : root.notice;
+        liked: root.liked;
+        undo-offered: root.undo-offered;
+        liked-list: root.liked-list;
+        volume <=> root.volume;
+        unsaved: root.unsaved;
+        like => { root.like(root.song); }
+        dislike => { root.dislike(root.song); }
+        undo => {
+            root.undo-offered = false;
+            root.undo();
+        }
+        choose-list(liked) => { root.choose-list(liked); }
+        choose-volume(level) => { root.choose-volume(level); }
         previous => { root.previous(); }
         play-pause => { root.play-pause(); }
         next => { root.next(); }
@@ -139,6 +211,11 @@ export component App inherits Window {
         width: 100%;
         height: 100%;
         version: root.version;
+        shuffle: root.shuffle;
+        toggle-shuffle => {
+            root.shuffle = !root.shuffle;
+            root.choose-shuffle(root.shuffle);
+        }
         back => { root.screen = Screen.player; }
         open-update => { root.screen = Screen.update; }
     }

@@ -9,6 +9,8 @@ export global Theme {
     out property <color> artist: #c8a57f;
     out property <color> arrow: #d09a5e;
     out property <color> frame: #cccccc;
+    /// Like and Dislike when they are not selected.
+    out property <color> tap: #94693a;
 }
 
 /// Counts touches, so that a screen can tell whether somebody is using it.
@@ -21,14 +23,15 @@ export component Button inherits Rectangle {
     in property <length> font-size: 28px;
     /// The main button of a screen, and anything selected, is pale.
     in property <bool> main;
+    in property <color> fill: Theme.button;
     in property <bool> enabled: true;
     out property <color> text-color: !root.enabled ? Theme.quiet : root.main ? Theme.main-text : Theme.text;
     callback clicked();
 
     border-radius: 12px;
     background: !root.enabled ? Theme.bar
-        : area.pressed ? (root.main ? Theme.main.darker(25%) : Theme.button.brighter(60%))
-        : root.main ? Theme.main : Theme.button;
+        : area.pressed ? (root.main ? Theme.main.darker(25%) : root.fill.brighter(root.fill == Theme.button ? 60% : 25%))
+        : root.main ? Theme.main : root.fill;
 
     area := TouchArea {
         enabled: root.enabled;
@@ -43,6 +46,78 @@ export component Button inherits Rectangle {
         color: root.text-color;
         font-size: root.font-size;
         font-weight: 600;
+    }
+
+    @children
+}
+
+/// A level from 0 to 1 that follows the finger anywhere on it.
+export component Slider inherits Rectangle {
+    in-out property <float> value;
+    callback moved();
+
+    property <length> knob: 60px;
+
+    function follow(x: length) {
+        root.value = clamp((x - root.knob / 2) / (root.width - root.knob), 0, 1);
+        root.moved();
+    }
+
+    Rectangle {
+        height: 20px;
+        border-radius: 10px;
+        background: Theme.button;
+    }
+
+    Rectangle {
+        x: 0;
+        width: handle.x + root.knob / 2;
+        height: 20px;
+        border-radius: 10px;
+        background: Theme.main;
+    }
+
+    handle := Rectangle {
+        x: (root.width - root.knob) * root.value;
+        width: root.knob;
+        height: root.knob;
+        border-radius: root.knob / 2;
+        background: Theme.main;
+    }
+
+    TouchArea {
+        moved => { root.follow(self.mouse-x); }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                Touches.count += 1;
+                root.follow(self.mouse-x);
+            }
+        }
+    }
+}
+
+/// One line of the settings list.
+export component Row inherits Button {
+    in property <string> name;
+    in property <string> value;
+
+    x: 32px;
+    width: 960px;
+    height: 88px;
+
+    Text {
+        x: 28px;
+        text: root.name;
+        color: Theme.text;
+        font-size: 28px;
+        font-weight: 600;
+    }
+
+    if root.value != "": Text {
+        x: parent.width - self.width - 28px;
+        text: root.value;
+        color: Theme.quiet;
+        font-size: 24px;
     }
 
     @children

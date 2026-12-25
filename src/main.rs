@@ -1,4 +1,5 @@
 mod audio;
+mod keeper;
 mod library;
 mod player;
 mod playlist;
@@ -7,19 +8,21 @@ mod systemd;
 #[cfg(test)]
 mod testing;
 mod update;
+mod volume;
 
 use std::{
     env,
     error::Error,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use library::Library;
-use player::{Controls, Event, Notice};
+use keeper::News;
+use player::{Event, Notice};
+use playlist::List;
 use semver::Version;
 use slint::{Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use update::{Outcome, Store};
@@ -30,7 +33,6 @@ slint::include_modules!();
 const TRIAL: Duration = Duration::from_secs(20);
 /// Holds the database. Songs are in `songs` inside it, a folder or a link to one.
 const DATA: &str = "/var/lib/pi-music";
-const RETRY_LIBRARY: Duration = Duration::from_secs(15);
 
 fn main() -> Result<(), Box<dyn Error>> {
     let version: Version = env!("CARGO_PKG_VERSION").parse()?;
@@ -59,12 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let controls = start_music(&app);
-    let previous = controls.clone();
-    app.on_previous(move || previous.previous());
-    let play_pause = controls.clone();
-    app.on_play_pause(move || play_pause.play_pause());
-    app.on_next(move || controls.next());
+    start_music(&app);
 
     // These run on the interface's own event loop, so they stop if the screen freezes.
     let weak = app.as_weak();
@@ -112,87 +109,103 @@ fn start_snapshots(app: &App) -> Option<Timer> {
     Some(timer)
 }
 
-/// Starts the player and, in the background, finds the songs for it.
-fn start_music(app: &App) -> Controls {
+/// Starts everything that has to do with the music and connects it to the screen. Each part
+/// has a thread of its own, so that the screen never waits and the music goes on whatever
+/// happens to the rest.
+fn start_music(app: &App) {
+    let (save, changes) = mpsc::channel();
+
     let weak = app.as_weak();
-    let controls = player::start(audio::open, move |event| {
-        // Pictures are decoded here, so that the screen never waits for them.
-        let show: Box<dyn FnOnce(App) + Send> = match event {
-            Event::Song { details, artwork } => {
-                let picture = artwork.and_then(|data| decode_artwork(&data));
-                Box::new(move |app| {
-                    app.set_song_title(details.title.into());
-                    app.set_song_artist(details.artist.into());
-                    app.set_song_album(details.album.into());
-                    app.set_has_artwork(picture.is_some());
-                    app.set_artwork(picture.map(slint::Image::from_rgb8).unwrap_or_default());
-                })
-            }
-            Event::Playing(playing) => Box::new(move |app| app.set_playing(playing)),
-            Event::Notice(notice) => Box::new(move |app| {
-                let text = match notice {
-                    None => "",
-                    Some(Notice::NoSongs) => "There is no music on this device.",
-                    Some(Notice::CannotPlay) => "The music on this device can't be played.",
-                    Some(Notice::NoSpeaker) => "Speaker not connected",
-                };
-                app.set_notice(text.into());
-            }),
-        };
-        let _ = weak.upgrade_in_event_loop(show);
-    });
+    let show_level = move |level| {
+        let _ = weak.upgrade_in_event_loop(move |app| app.set_volume(level));
+    };
+    let volume = volume::start(show_level, save.clone());
+
+    let weak = app.as_weak();
+    let show_event = move |event| {
+        let _ = weak.upgrade_in_event_loop(show(event));
+    };
+    let controls = player::start(audio::open, show_event, save);
+
+    let buttons = controls.clone();
+    app.on_previous(move || buttons.previous());
+    let buttons = controls.clone();
+    app.on_play_pause(move || buttons.play_pause());
+    let buttons = controls.clone();
+    app.on_next(move || buttons.next());
+    let buttons = controls.clone();
+    app.on_like(move |song| buttons.like(song.as_str().into()));
+    let buttons = controls.clone();
+    app.on_dislike(move |song| buttons.dislike(song.as_str().into()));
+    let buttons = controls.clone();
+    app.on_undo(move || buttons.undo());
+    let buttons = controls.clone();
+    app.on_choose_list(move |liked| buttons.list(if liked { List::Liked } else { List::All }));
+    let buttons = controls.clone();
+    app.on_choose_shuffle(move |shuffle| buttons.shuffle(shuffle));
+    let slider = volume.clone();
+    app.on_choose_volume(move |level| slider.set(level));
 
     let data = env::var_os("PI_MUSIC_DATA").map_or_else(|| DATA.into(), PathBuf::from);
     let songs = env::var_os("PI_MUSIC_SONGS").map_or_else(|| data.join("songs"), PathBuf::from);
-    let found = controls.clone();
+    let weak = app.as_weak();
     thread::spawn(move || {
-        if let Err(error) = read_library(songs, &data.join("library.db"), &found) {
+        let report = |news| match news {
+            News::Settings(settings) => {
+                controls.start_with(settings.list, settings.shuffle);
+                volume.start_with(settings.volume);
+            }
+            News::Songs(songs) => controls.songs(songs),
+            News::Saved(saved) => {
+                let _ = weak.upgrade_in_event_loop(move |app| app.set_unsaved(!saved));
+            }
+        };
+        if let Err(error) = keeper::run(songs, data.join("library.db"), &changes, report) {
             eprintln!("library: {error}");
         }
     });
-    controls
 }
 
-fn read_library(songs: PathBuf, database: &Path, controls: &Controls) -> rusqlite::Result<()> {
-    let mut library = Library::open(songs, database)?;
-    loop {
-        let songs = match library.refresh() {
-            Ok(found) => {
-                println!(
-                    "library: {} songs, {} new or changed",
-                    found.songs, found.new_or_changed
-                );
-                library.songs()?
-            }
-            Err(error) => {
-                eprintln!("library: the music folder can't be read: {error}");
-                Vec::new()
-            }
-        };
-        let done = !songs.is_empty();
-        controls.play_songs(songs);
-        if done {
-            break;
+/// Prepares what the screen should show. Pictures are decoded here, on the player's thread,
+/// so that the screen never waits for them.
+fn show(event: Event) -> Box<dyn FnOnce(App) + Send> {
+    match event {
+        Event::Song {
+            path,
+            details,
+            artwork,
+            liked,
+        } => {
+            let picture = artwork.and_then(|data| decode_artwork(&data));
+            Box::new(move |app| {
+                app.set_song(path.to_string_lossy().as_ref().into());
+                app.set_song_title(details.title.into());
+                app.set_song_artist(details.artist.into());
+                app.set_song_album(details.album.into());
+                app.set_liked(liked);
+                app.set_has_artwork(picture.is_some());
+                app.set_artwork(picture.map(slint::Image::from_rgb8).unwrap_or_default());
+            })
         }
-        thread::sleep(RETRY_LIBRARY);
+        Event::Playing(playing) => Box::new(move |app| app.set_playing(playing)),
+        Event::Notice(notice) => Box::new(move |app| {
+            let text = match notice {
+                None => "",
+                Some(Notice::NoSongs) => "There is no music on this device.",
+                Some(Notice::AllDisliked) => "You have disliked every song.",
+                Some(Notice::CannotPlay) => "The music on this device can't be played.",
+                Some(Notice::NoSpeaker) => "Speaker not connected",
+            };
+            app.set_notice(text.into());
+        }),
+        Event::Liked(liked) => Box::new(move |app| app.set_liked(liked)),
+        Event::Disliked => Box::new(|app| app.invoke_offer_undo()),
+        Event::List(list) => Box::new(move |app| app.set_liked_list(list == List::Liked)),
+        Event::Shuffle(shuffle) => Box::new(move |app| app.set_shuffle(shuffle)),
+        Event::NoLikedSongs => Box::new(|app| {
+            app.invoke_show_message("You have no liked songs, so all songs are playing.".into());
+        }),
     }
-
-    // The music is already playing. Reading every file takes a while the first time.
-    let started = Instant::now();
-    let mut total = 0;
-    loop {
-        match library.read_details()? {
-            0 => break,
-            count => total += count,
-        }
-    }
-    if total > 0 {
-        println!(
-            "library: details of {total} songs read in {} s",
-            started.elapsed().as_secs()
-        );
-    }
-    Ok(())
 }
 
 /// Turns a cover from a music file into a picture. Unusable ones count as missing.

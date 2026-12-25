@@ -1,26 +1,32 @@
-//! Keeps track of the songs in the music folder.
+//! Keeps track of the songs in the music folder, and of what people have chosen.
 //!
-//! The database only describes the files. It never changes or deletes them, and if it is
-//! lost it is built again.
+//! The database only describes the files. It never changes or deletes them. What it knows
+//! about them can be read again, but likes, dislikes and settings exist nowhere else.
 
 use std::{
     collections::HashMap,
+    error::Error,
     fs, io,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    thread,
+    time::{Duration, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, ErrorCode, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
-use crate::song::{self, Details};
+use crate::{
+    playlist::{Entry, List, Tap},
+    song::{self, Details},
+    volume::{Kind, Levels},
+};
 
-/// Songs whose details are saved together, to spare the SD card.
-const BATCH: usize = 50;
+/// Songs whose details are saved together, to spare the SD card. Few enough that a tap
+/// doesn't have to wait long for its turn.
+const BATCH: usize = 20;
 
-/// Changes must keep older versions of the player working, because an update can be rolled
-/// back after it has already opened the database. Add to it, don't rename or remove.
-const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS songs (
+/// Changes to these must keep older versions of the player working, because an update can be
+/// rolled back after it has already opened the database. Add to them, don't rename or remove.
+const SONGS: &str = " songs (
         id INTEGER PRIMARY KEY,
         file TEXT NOT NULL UNIQUE,         -- name inside the music folder
         size INTEGER NOT NULL,
@@ -30,10 +36,42 @@ const SCHEMA: &str = "
         album TEXT,
         missing INTEGER NOT NULL DEFAULT 0 -- 1 while the file isn't in the folder
     );";
+/// What people chose on this device, apart from the songs, so that nothing learned about the
+/// files can ever change it.
+const CHOICES: &str = "
+    CREATE TABLE IF NOT EXISTS taps (
+        file TEXT PRIMARY KEY,             -- as in songs
+        choice TEXT NOT NULL               -- 'liked', 'disliked', or 'neither' if taken back
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+        name TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );";
 
 pub struct Library {
     folder: PathBuf,
+    file: PathBuf,
     database: Connection,
+    /// False while the database only exists in memory, because the disk doesn't work.
+    on_disk: bool,
+}
+
+/// Something to remember.
+#[derive(Clone, Debug)]
+pub enum Change {
+    /// `None` forgets that the song was ever tapped.
+    Tap(PathBuf, Option<Tap>),
+    List(List),
+    Shuffle(bool),
+    /// Where the volume slider is for one kind of output, from 0 to 1.
+    Volume(Kind, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub list: List,
+    pub shuffle: bool,
+    pub volume: Levels,
 }
 
 /// What a look at the music folder found.
@@ -44,28 +82,37 @@ pub struct Found {
 }
 
 impl Library {
-    /// Opens the database. Music must play even when that fails, so a damaged database is set
-    /// aside and replaced, and without a usable disk the library is kept in memory.
-    pub fn open(folder: PathBuf, database: &Path) -> rusqlite::Result<Self> {
-        let connection = connect(database)
-            .or_else(|error| {
-                eprintln!("library: {error}");
-                if matches!(
-                    error.sqlite_error_code(),
-                    Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-                ) {
-                    set_aside(database);
-                }
-                connect(database)
-            })
-            .or_else(|error| {
+    /// Opens the database. Music must play even when that fails, so without a usable disk the
+    /// library is kept in memory, with whatever can still be read from the disk.
+    pub fn open(folder: PathBuf, file: PathBuf) -> rusqlite::Result<Self> {
+        let (database, on_disk) = match open_file(&file) {
+            Ok(database) => (database, true),
+            Err(error) => {
                 eprintln!("library: keeping it in memory, {error}");
-                connect(Path::new(":memory:"))
-            })?;
+                let database = match read_only(&file) {
+                    Ok(file) => in_memory(&file)?,
+                    Err(_) => connect(Path::new(":memory:"))?,
+                };
+                (database, false)
+            }
+        };
         Ok(Self {
             folder,
-            database: connection,
+            file,
+            database,
+            on_disk,
         })
+    }
+
+    pub fn on_disk(&self) -> bool {
+        self.on_disk
+    }
+
+    /// Tries the disk again when it couldn't be used at all.
+    pub fn reopen(&mut self) -> Result<(), Box<dyn Error>> {
+        self.database = open_file(&self.file)?;
+        self.on_disk = true;
+        Ok(())
     }
 
     /// Brings the database up to date with the files in the music folder.
@@ -74,9 +121,20 @@ impl Library {
         let files = list_songs(&self.folder)?;
         self.store(&files)
             .or_else(|error| {
-                // The card may be full, for example. The music doesn't need the database.
-                eprintln!("library: keeping it in memory, {error}");
-                self.database = connect(Path::new(":memory:"))?;
+                // The card may be full, for example. The list of songs can be made again, so
+                // it moves to memory, and only the choices still need the disk.
+                eprintln!("library: keeping the songs in memory, {error}");
+                self.database.execute_batch(&format!(
+                    "PRAGMA temp_store = MEMORY;
+                     CREATE TEMP TABLE IF NOT EXISTS {SONGS}
+                     INSERT OR IGNORE INTO temp.songs SELECT * FROM main.songs;"
+                ))?;
+                self.store(&files)
+            })
+            .or_else(|error| {
+                eprintln!("library: keeping everything in memory, {error}");
+                self.database = in_memory(&self.database)?;
+                self.on_disk = false;
                 self.store(&files)
             })
             .map_err(io::Error::other)
@@ -117,13 +175,88 @@ impl Library {
         })
     }
 
-    /// Every song that can be played now.
-    pub fn songs(&self) -> rusqlite::Result<Vec<PathBuf>> {
+    /// Every song that can be played now, by artist and title.
+    pub fn songs(&self) -> rusqlite::Result<Vec<Entry>> {
         self.database
-            .prepare("SELECT file FROM songs WHERE NOT missing ORDER BY file")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .map(|name| Ok(self.folder.join(name?)))
+            .prepare(
+                "SELECT file, choice FROM songs LEFT JOIN taps USING (file) WHERE NOT missing
+                 ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, file",
+            )?
+            .query_map([], |row| {
+                let choice: Option<String> = row.get(1)?;
+                Ok(Entry {
+                    path: self.folder.join(row.get::<_, String>(0)?),
+                    tap: match choice.as_deref() {
+                        Some("liked") => Some(Tap::Liked),
+                        Some("disliked") => Some(Tap::Disliked),
+                        Some("neither") => Some(Tap::Neither),
+                        _ => None,
+                    },
+                })
+            })?
             .collect()
+    }
+
+    pub fn settings(&self) -> Settings {
+        let get = |name| -> Option<String> {
+            self.database
+                .query_row("SELECT value FROM settings WHERE name = ?", [name], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .unwrap_or_else(|error| {
+                    eprintln!("library: the setting {name} can't be read: {error}");
+                    None
+                })
+        };
+        let volume = |name| {
+            get(name)
+                .and_then(|value| value.parse().ok())
+                .filter(|volume| (0.0..=1.0).contains(volume))
+        };
+        Settings {
+            list: match get("list").as_deref() {
+                Some("liked") => List::Liked,
+                _ => List::All,
+            },
+            shuffle: get("shuffle").as_deref() != Some("off"),
+            volume: Levels {
+                wired: volume("volume wired"),
+                bluetooth: volume("volume bluetooth"),
+            },
+        }
+    }
+
+    /// Saves all of these or none. When it returns, a power cut can't undo them.
+    pub fn save(&mut self, changes: &[Change]) -> rusqlite::Result<()> {
+        let result = self.save_all(changes);
+        if result.as_ref().is_err_and(is_damaged) {
+            // `reopen` repairs it.
+            self.on_disk = false;
+        }
+        result
+    }
+
+    fn save_all(&mut self, changes: &[Change]) -> rusqlite::Result<()> {
+        let all = self.database.transaction()?;
+        for change in changes {
+            let (name, value) = match change {
+                Change::Tap(path, tap) => {
+                    save_tap(&all, path, *tap)?;
+                    continue;
+                }
+                Change::List(List::All) => ("list", "all".into()),
+                Change::List(List::Liked) => ("list", "liked".into()),
+                Change::Shuffle(on) => ("shuffle", if *on { "on" } else { "off" }.into()),
+                Change::Volume(Kind::Wired, level) => ("volume wired", level.to_string()),
+                Change::Volume(Kind::Bluetooth, level) => ("volume bluetooth", level.to_string()),
+            };
+            all.execute(
+                "INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)",
+                [name, &value],
+            )?;
+        }
+        all.commit()
     }
 
     /// Reads the title, artist and album of a few songs that don't have them yet.
@@ -156,12 +289,57 @@ impl Library {
     }
 }
 
+fn save_tap(database: &Connection, path: &Path, tap: Option<Tap>) -> rusqlite::Result<()> {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let choice = match tap {
+        None => {
+            database.execute("DELETE FROM taps WHERE file = ?", [file])?;
+            return Ok(());
+        }
+        Some(Tap::Liked) => "liked",
+        Some(Tap::Disliked) => "disliked",
+        Some(Tap::Neither) => "neither",
+    };
+    database.execute(
+        "INSERT OR REPLACE INTO taps (file, choice) VALUES (?, ?)",
+        params![file, choice],
+    )?;
+    Ok(())
+}
+
+/// Opens the database on the disk. Only one that is damaged for certain is replaced. Anything
+/// else, such as a full or busy disk, can pass, and must not cost anybody their likes.
+fn open_file(file: &Path) -> Result<Connection, Box<dyn Error>> {
+    finish_replacing(file)?;
+    let error = match connect(file) {
+        Ok(database) => return Ok(database),
+        Err(error) => error,
+    };
+    eprintln!("library: {error}, trying again");
+    thread::sleep(Duration::from_millis(500));
+    match connect(file) {
+        Err(error) if is_damaged(&error) => {
+            eprintln!("library: {error}, building a new one");
+            rebuild(file)
+        }
+        result => Ok(result?),
+    }
+}
+
+fn is_damaged(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
 fn connect(path: &Path) -> rusqlite::Result<Connection> {
-    let database = Connection::open(path)?;
+    let mut database = Connection::open(path)?;
+    // Nothing else should be using it, so don't keep the music waiting.
+    database.busy_timeout(Duration::from_secs(1))?;
     // With these two, a power cut can't damage the database or lose anything already saved.
     database.pragma_update(None, "journal_mode", "WAL")?;
     database.pragma_update(None, "synchronous", "FULL")?;
-    database.execute_batch(SCHEMA)?;
     database.query_row("PRAGMA quick_check", [], |row| {
         let result: String = row.get(0)?;
         if result == "ok" {
@@ -173,22 +351,130 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
             ))
         }
     })?;
+    let upgrade = database.transaction()?;
+    let had_choices = upgrade.table_exists(None, "taps")?;
+    upgrade.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {SONGS} {CHOICES}"))?;
+    let damaged = beside(path, ".damaged");
+    if !had_choices && damaged.exists() {
+        // After a rollback, an old version that knew nothing of choices may have replaced the
+        // database. This happens once, because now there is a table for them.
+        copy_choices(&read_only(&damaged)?, &upgrade)?;
+    }
+    upgrade.commit()?;
     Ok(database)
 }
 
-/// Keeps a damaged database for later inspection and makes room for a new one.
-fn set_aside(database: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut from = database.as_os_str().to_owned();
-        from.push(suffix);
-        let mut to = database.as_os_str().to_owned();
-        to.push(format!(".damaged{suffix}"));
-        if let Err(error) = fs::rename(&from, &to)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!("library: could not set aside the damaged database: {error}");
+fn read_only(file: &Path) -> rusqlite::Result<Connection> {
+    let database = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // `connect` has already waited.
+    database.busy_timeout(Duration::from_millis(100))?;
+    Ok(database)
+}
+
+/// A library that is gone when the app stops, with the choices from another one.
+fn in_memory(from: &Connection) -> rusqlite::Result<Connection> {
+    let database = connect(Path::new(":memory:"))?;
+    copy_choices(from, &database)?;
+    Ok(database)
+}
+
+/// Copies likes, dislikes and settings, as far as they can be read. An error means that they
+/// can't be written.
+fn copy_choices(from: &Connection, to: &Connection) -> rusqlite::Result<()> {
+    for (table, name, value) in [("settings", "name", "value"), ("taps", "file", "choice")] {
+        // Reading in order stops at the first damaged page.
+        let sql = format!("SELECT {name}, {value} FROM {table} NOT INDEXED");
+        let mut rows: HashMap<String, String> =
+            readable(from, &sql, |row| Ok((row.get(0)?, row.get(1)?)))
+                .into_iter()
+                .collect();
+        // The names are also in an index, on other pages, and it leads to the rest one by one.
+        let names: Vec<String> = readable(from, &format!("SELECT {name} FROM {table}"), |row| {
+            row.get(0)
+        });
+        let sql = format!("SELECT {value} FROM {table} WHERE {name} = ?");
+        for name in names {
+            if !rows.contains_key(&name)
+                && let Ok(value) = from.query_row(&sql, [&name], |row| row.get(0))
+            {
+                rows.insert(name, value);
+            }
+        }
+        let sql = format!("INSERT OR REPLACE INTO {table} ({name}, {value}) VALUES (?, ?)");
+        for (name, value) in &rows {
+            to.execute(&sql, [name, value])?;
+        }
+        if table == "taps" {
+            println!("library: {} likes and dislikes copied", rows.len());
         }
     }
+    Ok(())
+}
+
+/// The rows up to the first one that can't be read.
+fn readable<T>(
+    from: &Connection,
+    sql: &str,
+    read: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>,
+) -> Vec<T> {
+    let Ok(mut rows) = from.prepare(sql) else {
+        return Vec::new();
+    };
+    rows.query_map([], read)
+        .map(|rows| rows.map_while(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+/// Replaces a damaged database with a new one that has the same choices, as far as they can
+/// still be read. The damaged one is kept for later inspection.
+fn rebuild(file: &Path) -> Result<Connection, Box<dyn Error>> {
+    let unfinished = beside(file, ".new");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(beside(&unfinished, suffix));
+        // From an earlier time. A log must never end up beside a database it doesn't belong to.
+        let _ = fs::remove_file(beside(file, &format!(".damaged{suffix}")));
+    }
+    let new = connect(&unfinished)?;
+    copy_choices(&read_only(file)?, &new)?;
+    // Closing it leaves everything in one file, which can be moved.
+    new.close().map_err(|(_, error)| error)?;
+    // On a nearly full card closing succeeds, but some of the choices stay in the log.
+    if beside(&unfinished, "-wal").exists() {
+        return Err("no room to finish the new database".into());
+    }
+    fs::rename(&unfinished, beside(file, ".ready"))?;
+    sync_folder(file)?;
+    finish_replacing(file)?;
+    Ok(connect(file)?)
+}
+
+/// Puts a rebuilt database in place, if there is one. The power can fail after every step, so
+/// the next start does whatever is left.
+fn finish_replacing(file: &Path) -> io::Result<()> {
+    let ready = beside(file, ".ready");
+    if !ready.exists() {
+        return Ok(());
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let from = beside(file, suffix);
+        if from.exists() {
+            fs::rename(from, beside(file, &format!(".damaged{suffix}")))?;
+        }
+    }
+    // The old log has to be gone for certain before another database gets this name.
+    sync_folder(file)?;
+    fs::rename(ready, file)?;
+    sync_folder(file)
+}
+
+fn sync_folder(file: &Path) -> io::Result<()> {
+    fs::File::open(file.parent().unwrap_or(Path::new(".")))?.sync_all()
+}
+
+fn beside(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 /// The name, size and modification time of every MP3 file in the folder.
@@ -224,7 +510,7 @@ mod tests {
     use crate::testing::{Folder, Mp3};
 
     fn open(folder: &Folder) -> Library {
-        Library::open(folder.path().to_owned(), &folder.path().join("library.db")).unwrap()
+        Library::open(folder.path().to_owned(), folder.path().join("library.db")).unwrap()
     }
 
     fn rows(library: &Library) -> Vec<(String, String, String, String)> {
@@ -315,16 +601,318 @@ mod tests {
         assert_eq!(library.songs().unwrap().len(), 1);
     }
 
+    fn like(library: &mut Library, name: &str) -> rusqlite::Result<()> {
+        library.save(&[Change::Tap(name.into(), Some(Tap::Liked))])
+    }
+
+    fn taps(library: &Library) -> Vec<Option<Tap>> {
+        let songs = library.songs().unwrap();
+        songs.iter().map(|song| song.tap).collect()
+    }
+
+    /// What version 0.3.0 did with its database, statement by statement.
+    fn run_old_version(database: &mut Connection) {
+        database
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS songs (
+                    id INTEGER PRIMARY KEY, file TEXT NOT NULL UNIQUE, size INTEGER NOT NULL,
+                    modified INTEGER NOT NULL, title TEXT, artist TEXT, album TEXT,
+                    missing INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+        let change = database.transaction().unwrap();
+        for sql in [
+            "UPDATE songs SET missing = 1 WHERE file = 'gone.mp3'",
+            "INSERT INTO songs (file, size, modified) VALUES ('a.mp3', 1, 2)
+             ON CONFLICT (file) DO UPDATE SET size = 1, modified = 2, title = NULL,
+                 artist = NULL, album = NULL
+             WHERE size != 1 OR modified != 2",
+            "UPDATE songs SET missing = 0 WHERE file = 'a.mp3' AND missing",
+            "UPDATE songs SET title = 'One', artist = 'Ann', album = '' WHERE file = 'a.mp3'",
+        ] {
+            change.execute(sql, []).unwrap();
+        }
+        change.commit().unwrap();
+        for sql in [
+            "SELECT file FROM songs WHERE NOT missing ORDER BY file",
+            "SELECT file FROM songs WHERE title IS NULL AND NOT missing LIMIT 50",
+        ] {
+            database.query_row(sql, [], |_| Ok(())).optional().unwrap();
+        }
+    }
+
     #[test]
-    fn a_damaged_database_is_replaced() {
+    fn the_database_can_go_from_the_old_version_to_this_one_and_back() {
+        let folder = Folder::new("library-old");
+        folder.write("a.mp3", &Mp3::new().tags("One", "Ann", "").build());
+        let file = folder.path().join("library.db");
+        run_old_version(&mut Connection::open(&file).unwrap());
+        Connection::open(&file)
+            .unwrap()
+            .execute("UPDATE songs SET id = 70", [])
+            .unwrap();
+
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        library.read_details().unwrap();
+        like(&mut library, "a.mp3").unwrap();
+        drop(library);
+
+        run_old_version(&mut Connection::open(&file).unwrap());
+
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        library.read_details().unwrap();
+        assert_eq!(rows(&library), [row("a.mp3", "One", "Ann", "")]);
+        assert_eq!(taps(&library), [Some(Tap::Liked)]);
+        let id: i64 = library
+            .database
+            .query_row("SELECT id FROM songs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(id, 70);
+    }
+
+    #[test]
+    fn a_tap_replaces_the_one_before_and_survives_changes_to_the_file() {
+        let folder = Folder::new("library-taps");
+        folder.write("a.mp3", &Mp3::new().build());
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        for tap in [
+            Some(Tap::Liked),
+            None,
+            Some(Tap::Neither),
+            Some(Tap::Disliked),
+        ] {
+            library.save(&[Change::Tap("a.mp3".into(), tap)]).unwrap();
+            assert_eq!(taps(&library), [tap]);
+        }
+        fs::remove_file(folder.path().join("a.mp3")).unwrap();
+        library.refresh().unwrap();
+        folder.write("a.mp3", &Mp3::new().tags("Other", "Bob", "").build());
+        library.refresh().unwrap();
+        assert_eq!(taps(&library), [Some(Tap::Disliked)]);
+    }
+
+    #[test]
+    fn a_damaged_database_is_replaced_and_the_choices_are_rescued() {
         let folder = Folder::new("library-damaged");
         folder.write("a.mp3", &Mp3::new().build());
         folder.write("library.db", &[b'x'; 9000]);
         let mut library = open(&folder);
+        assert!(library.on_disk());
         assert_eq!(library.refresh().unwrap().new_or_changed, 1);
+        like(&mut library, "a.mp3").unwrap();
+        library.save(&[Change::Shuffle(false)]).unwrap();
         drop(library);
-        assert_eq!(open(&folder).songs().unwrap().len(), 1);
-        assert!(folder.path().join("library.db.damaged").exists());
+        // Something else in the file is damaged.
+        let data = damage(&folder, "songs");
+
+        let mut library = open(&folder);
+        assert!(library.on_disk());
+        assert_eq!(library.refresh().unwrap().new_or_changed, 1);
+        assert_eq!(taps(&library), [Some(Tap::Liked)]);
+        assert!(!library.settings().shuffle);
+        let damaged = fs::read(folder.path().join("library.db.damaged")).unwrap();
+        assert_eq!(damaged, data);
+    }
+
+    /// Fills the page where a table begins, or its first leaf if it has several pages, with
+    /// nonsense. The page size is 4096.
+    fn damage(folder: &Folder, table: &str) -> Vec<u8> {
+        let file = folder.path().join("library.db");
+        let sql = "SELECT rootpage FROM sqlite_schema WHERE name = ?";
+        let root: isize = Connection::open(&file)
+            .unwrap()
+            .query_row(sql, [table], |row| row.get(0))
+            .unwrap();
+        let mut data = fs::read(&file).unwrap();
+        let mut page = (root as usize - 1) * 4096;
+        // Pages of these kinds only lead to others.
+        if [2, 5].contains(&data[page]) {
+            let cell = page + usize::from(u16::from_be_bytes([data[page + 12], data[page + 13]]));
+            let leaf = u32::from_be_bytes(data[cell..cell + 4].try_into().unwrap());
+            page = (leaf as usize - 1) * 4096;
+        }
+        data[page..page + 4096].fill(0x55);
+        folder.write("library.db", &data);
+        data
+    }
+
+    fn tap_count(library: &Library) -> i64 {
+        library
+            .database
+            .query_row("SELECT count(*) FROM taps", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn one_damaged_page_does_not_cost_the_other_choices() {
+        // The second is the index on the names.
+        for part in ["taps", "sqlite_autoindex_taps_1"] {
+            let folder = Folder::new("library-page");
+            let mut library = open(&folder);
+            let taps: Vec<Change> = (0..1000)
+                .map(|n| {
+                    Change::Tap(
+                        format!("A long title {n:05} by Ann.mp3").into(),
+                        Some(Tap::Liked),
+                    )
+                })
+                .collect();
+            library.save(&taps).unwrap();
+            library
+                .save(&[Change::Shuffle(false), Change::Volume(Kind::Wired, 0.2)])
+                .unwrap();
+            drop(library);
+            damage(&folder, part);
+            let library = open(&folder);
+            assert!(library.on_disk());
+            let count = tap_count(&library);
+            assert!((850..=1000).contains(&count), "{count} taps");
+            assert!(!library.settings().shuffle);
+            assert_eq!(library.settings().volume.wired, Some(0.2));
+        }
+    }
+
+    #[test]
+    fn a_new_database_that_cannot_be_written_does_not_replace_the_damaged_one() {
+        let folder = Folder::new("library-full");
+        folder.write("a.mp3", &Mp3::new().build());
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        like(&mut library, "a.mp3").unwrap();
+        drop(library);
+        let damaged = damage(&folder, "songs");
+        let file = folder.path().join("library.db");
+        // As on a full card: the new database can be opened, but not filled.
+        let full = Connection::open_in_memory().unwrap();
+        assert!(copy_choices(&read_only(&file).unwrap(), &full).is_err());
+        // Nor can it be put in place.
+        fs::create_dir(folder.path().join("library.db.new")).unwrap();
+        let mut library = open(&folder);
+        assert!(!library.on_disk());
+        library.refresh().unwrap();
+        assert_eq!(taps(&library), [Some(Tap::Liked)]);
+        assert_eq!(fs::read(&file).unwrap(), damaged);
+        fs::remove_dir(folder.path().join("library.db.new")).unwrap();
+        library.reopen().unwrap();
+        assert_eq!(tap_count(&library), 1);
+    }
+
+    #[test]
+    fn a_power_cut_at_any_step_of_the_replacement_loses_nothing() {
+        // What has already been moved when the power fails.
+        for moved in 0..=3 {
+            let folder = Folder::new("library-cut");
+            folder.write("a.mp3", &Mp3::new().build());
+            let mut library = open(&folder);
+            library.refresh().unwrap();
+            drop(library);
+            // The tap is only in the log, and another part is damaged.
+            damage(&folder, "songs");
+            let file = folder.path().join("library.db");
+            let other = Connection::open(&file).unwrap();
+            other
+                .execute("INSERT INTO taps VALUES ('a.mp3', 'liked')", [])
+                .unwrap();
+            let all = ["", "-wal", "-shm"].map(|suffix| fs::read(beside(&file, suffix)).unwrap());
+            let new = connect(&beside(&file, ".ready")).unwrap();
+            copy_choices(&other, &new).unwrap();
+            new.close().unwrap();
+            drop(other);
+            for (n, (suffix, data)) in ["", "-wal", "-shm"].into_iter().zip(all).enumerate() {
+                let _ = fs::remove_file(beside(&file, suffix));
+                let place = if n < moved { ".damaged" } else { "" };
+                fs::write(beside(&file, &format!("{place}{suffix}")), data).unwrap();
+            }
+
+            let mut library = open(&folder);
+            library.refresh().unwrap();
+            assert_eq!(taps(&library), [Some(Tap::Liked)], "{moved} moved");
+            assert!(library.on_disk());
+            assert!(beside(&file, ".damaged-wal").exists());
+            assert!(!beside(&file, ".ready").exists());
+        }
+    }
+
+    #[test]
+    fn choices_come_back_after_an_old_version_replaced_the_database() {
+        let folder = Folder::new("library-aside");
+        folder.write("a.mp3", &Mp3::new().build());
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        like(&mut library, "a.mp3").unwrap();
+        drop(library);
+        let file = folder.path().join("library.db");
+        fs::rename(&file, beside(&file, ".damaged")).unwrap();
+        run_old_version(&mut Connection::open(&file).unwrap());
+
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        assert_eq!(taps(&library), [Some(Tap::Liked)]);
+        // Only once. From now on the newer database is right.
+        library.save(&[Change::Tap("a.mp3".into(), None)]).unwrap();
+        drop(library);
+        assert_eq!(taps(&open(&folder)), [None]);
+    }
+
+    #[test]
+    fn songs_that_do_not_fit_on_the_disk_do_not_keep_choices_from_it() {
+        let folder = Folder::new("library-new-songs");
+        folder.write("a.mp3", &Mp3::new().build());
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        library.read_details().unwrap();
+        // As if the card were full as soon as the list of songs grows.
+        let sql = "CREATE TRIGGER full BEFORE INSERT ON songs
+                   BEGIN SELECT RAISE(ABORT, 'full'); END";
+        library.database.execute_batch(sql).unwrap();
+        folder.write("b.mp3", &Mp3::new().build());
+        assert_eq!(library.refresh().unwrap().new_or_changed, 1);
+        assert!(library.on_disk());
+        assert_eq!(library.songs().unwrap().len(), 2);
+        assert_eq!(library.read_details().unwrap(), 1);
+        like(&mut library, "b.mp3").unwrap();
+        assert_eq!(taps(&library), [None, Some(Tap::Liked)]);
+        drop(library);
+        assert_eq!(tap_count(&open(&folder)), 1);
+    }
+
+    #[test]
+    fn a_passing_problem_does_not_replace_the_database() {
+        let folder = Folder::new("library-busy");
+        folder.write("a.mp3", &Mp3::new().build());
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        like(&mut library, "a.mp3").unwrap();
+        // The disk stops working, here because nothing may be written any more.
+        library
+            .database
+            .pragma_update(None, "query_only", true)
+            .unwrap();
+        folder.write("b.mp3", &Mp3::new().build());
+        library.refresh().unwrap();
+        assert!(!library.on_disk());
+        assert_eq!(taps(&library), [Some(Tap::Liked), None]);
+        drop(library);
+
+        // Something else is using the database for longer than anybody waits.
+        let other = Connection::open(folder.path().join("library.db")).unwrap();
+        other
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE;")
+            .unwrap();
+        let mut library = open(&folder);
+        assert!(!library.on_disk());
+        library.refresh().unwrap();
+        assert_eq!(library.songs().unwrap().len(), 2);
+        assert!(library.reopen().is_err());
+        drop(other);
+        library.reopen().unwrap();
+        assert!(library.on_disk());
+        library.refresh().unwrap();
+        assert_eq!(taps(&library), [Some(Tap::Liked), None]);
+        assert!(!folder.path().join("library.db.damaged").exists());
     }
 
     #[test]
@@ -332,17 +920,9 @@ mod tests {
         let folder = Folder::new("library-memory");
         folder.write("a.mp3", &Mp3::new().build());
         let nowhere = folder.path().join("no/such/folder/library.db");
-        let mut library = Library::open(folder.path().to_owned(), &nowhere).unwrap();
+        let mut library = Library::open(folder.path().to_owned(), nowhere).unwrap();
         library.refresh().unwrap();
         assert_eq!(library.songs().unwrap().len(), 1);
-
-        // Nor on being able to write to it.
-        let mut library = open(&folder);
-        library
-            .database
-            .pragma_update(None, "query_only", true)
-            .unwrap();
-        library.refresh().unwrap();
-        assert_eq!(library.songs().unwrap().len(), 1);
+        assert!(!library.on_disk());
     }
 }

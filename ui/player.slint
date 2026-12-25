@@ -1,4 +1,4 @@
-import { Theme, Button } from "widgets.slint";
+import { Theme, Button, Slider } from "widgets.slint";
 
 component SkipButton inherits Button {
     in property <string> word;
@@ -24,6 +24,66 @@ component SkipButton inherits Button {
         color: Theme.text;
         font-size: 32px;
         font-weight: 600;
+    }
+}
+
+/// Like, Dislike and Undo: an icon and a word.
+component TapButton inherits Button {
+    in property <string> word;
+    in property <string> icon;
+
+    fill: Theme.tap;
+
+    Path {
+        x: 14px;
+        width: 32px;
+        height: 32px;
+        viewbox-width: 48;
+        viewbox-height: 48;
+        commands: root.icon;
+        fill: root.text-color;
+    }
+
+    Text {
+        x: 50px;
+        width: parent.width - 58px;
+        horizontal-alignment: center;
+        text: root.word;
+        color: root.text-color;
+        font-size: 26px;
+        font-weight: 600;
+    }
+}
+
+component VolumeButton inherits Button {
+    in property <bool> louder;
+
+    width: 104px;
+    height: 88px;
+
+    // A speaker, and a minus or plus.
+    Path {
+        x: 16px;
+        width: 34px;
+        height: 40px;
+        viewbox-width: 34;
+        viewbox-height: 40;
+        commands: "M 0 12 L 13 12 L 13 28 L 0 28 Z M 11 12 L 30 0 L 30 40 L 11 28 Z";
+        fill: root.text-color;
+    }
+
+    Rectangle {
+        x: 60px;
+        width: 28px;
+        height: 6px;
+        background: root.text-color;
+    }
+
+    if root.louder: Rectangle {
+        x: 71px;
+        width: 6px;
+        height: 28px;
+        background: root.text-color;
     }
 }
 
@@ -73,6 +133,16 @@ export component PlayerScreen inherits Rectangle {
     in property <bool> has-artwork;
     in property <bool> playing;
     in property <string> notice;
+    in property <bool> liked;
+    in property <bool> undo-offered;
+    in property <bool> liked-list;
+    in-out property <float> volume;
+    in property <bool> unsaved;
+    callback like();
+    callback dislike();
+    callback undo();
+    callback choose-list(bool);
+    callback choose-volume(float);
     callback previous();
     callback play-pause();
     callback next();
@@ -139,9 +209,81 @@ export component PlayerScreen inherits Rectangle {
         height: 32px;
         horizontal-alignment: center;
         vertical-alignment: center;
-        text: root.song-title == "" ? "" : "Playing from this device";
-        color: Theme.quiet;
+        text: root.unsaved ? "Your choice can't be saved yet"
+            : root.undo-offered ? "That song won't play again"
+            : root.song-title == "" ? "" : "Playing from this device";
+        color: root.unsaved || root.undo-offered ? Theme.text : Theme.quiet;
         font-size: 20px;
+    }
+
+    TapButton {
+        x: 32px;
+        y: 488px;
+        width: 152px;
+        height: 88px;
+        word: root.liked ? "Liked" : "Like";
+        main: root.liked;
+        enabled: root.song-title != "";
+        icon: "M 2 20 L 11 20 L 11 44 L 2 44 Z M 15 21 L 24 4 C 29 4 31 8 30 12 L 28 18 L 41 18 C 45 18 47 21 46 25 L 42 40 C 41 43 39 44 36 44 L 15 44 Z";
+        clicked => { root.like(); }
+    }
+
+    if !root.undo-offered: TapButton {
+        x: 200px;
+        y: 488px;
+        width: 152px;
+        height: 88px;
+        word: "Dislike";
+        enabled: root.song-title != "";
+        icon: "M 2 28 L 11 28 L 11 4 L 2 4 Z M 15 27 L 24 44 C 29 44 31 40 30 36 L 28 30 L 41 30 C 45 30 47 27 46 23 L 42 8 C 41 5 39 4 36 4 L 15 4 Z";
+        clicked => { root.dislike(); }
+    }
+
+    // Takes the place of Dislike, where the finger still is.
+    if root.undo-offered: TapButton {
+        x: 200px;
+        y: 488px;
+        width: 152px;
+        height: 88px;
+        word: "Undo";
+        main: true;
+        icon: "M 4 18 L 21 4 L 21 32 Z M 21 14 L 28 14 C 39 14 46 21 46 30 C 46 39 39 46 28 46 L 12 46 L 12 38 L 28 38 C 34 38 38 35 38 30 C 38 25 34 22 28 22 L 21 22 Z";
+        clicked => {
+            // Tapping Dislike twice by accident must not undo it.
+            if !too-soon.running { root.undo(); }
+        }
+
+        too-soon := Timer {
+            interval: 600ms;
+            triggered => { self.running = false; }
+        }
+    }
+
+    Rectangle {
+        x: 384px;
+        y: 92px;
+        width: 608px;
+        height: 64px;
+        border-radius: 12px;
+        clip: true;
+
+        Button {
+            x: 0;
+            width: 304px;
+            border-radius: 0;
+            label: "All songs";
+            main: !root.liked-list;
+            clicked => { root.choose-list(false); }
+        }
+
+        Button {
+            x: 304px;
+            width: 304px;
+            border-radius: 0;
+            label: "Liked songs";
+            main: root.liked-list;
+            clicked => { root.choose-list(true); }
+        }
     }
 
     if root.notice == "": Rectangle {
@@ -239,5 +381,34 @@ export component PlayerScreen inherits Rectangle {
         word: "Skip";
         forwards: true;
         clicked => { root.next(); }
+    }
+
+    VolumeButton {
+        x: 384px;
+        y: 488px;
+        clicked => {
+            // Twenty steps from silent to loudest.
+            root.volume = max(0, Math.ceil(root.volume * 20 - 0.1) - 1) / 20;
+            root.choose-volume(root.volume);
+        }
+    }
+
+    Slider {
+        x: 504px;
+        y: 488px;
+        width: 368px;
+        height: 88px;
+        value <=> root.volume;
+        moved => { root.choose-volume(root.volume); }
+    }
+
+    VolumeButton {
+        x: 888px;
+        y: 488px;
+        louder: true;
+        clicked => {
+            root.volume = min(20, Math.floor(root.volume * 20 + 0.1) + 1) / 20;
+            root.choose-volume(root.volume);
+        }
     }
 }

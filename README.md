@@ -2,7 +2,10 @@
 
 A touchscreen music player for a Raspberry Pi 3B+, written in Rust with Slint.
 
-It plays the MP3 files in one folder, in random order, and starts by itself after a boot.
+It plays the MP3 files in one folder and starts by itself after a boot. Songs can be liked or
+disliked, and it plays either all songs or only the liked ones. A disliked song never comes up
+again, but its file stays. The order is random unless Shuffle is switched off in Settings; then
+it goes by artist and title.
 
 ## Songs
 
@@ -10,8 +13,14 @@ Put the songs in `/var/lib/pi-music/songs` on the Pi, or make that a link to the
 holds them. The player reads them into `/var/lib/pi-music/library.db` and never changes or
 deletes a song. New songs are found the next time the player starts.
 
+Likes, dislikes and settings are only in that database, so back it up if they matter. A
+damaged one is set aside as `library.db.damaged` and replaced, with every choice that can still
+be read.
+
 Sound goes to the system's default output through PipeWire's PulseAudio service
-(`pipewire-pulse`), so the player follows when that changes.
+(`pipewire-pulse`), so the player follows when that changes. The volume slider sets the
+system's volume of that output, up to 100% for Bluetooth and 85% for anything else, because
+more can distort. Wired and Bluetooth outputs each keep their own level.
 
 ## Develop on the Mac
 
@@ -24,8 +33,8 @@ Sound goes to the system's default output through PipeWire's PulseAudio service
 ## Release an update
 
 1. Change `version` in `Cargo.toml`, run `cargo build`, and commit.
-2. Tag that commit with the same version, for example `git tag v0.3.0`.
-3. Push both: `git push origin main v0.3.0`.
+2. Tag that commit with the same version, for example `git tag v0.4.0`.
+3. Push both: `git push origin main v0.4.0`.
 
 GitHub Actions tests, builds and publishes it. Players then get it from their Update button.
 
