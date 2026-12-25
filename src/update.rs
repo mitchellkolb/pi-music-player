@@ -38,8 +38,10 @@ pub struct Manifest {
 
 #[derive(Debug)]
 pub enum Failure {
-    /// The release server could not be reached or gave an unusable answer.
+    /// The release server could not be reached, or the connection dropped.
     Unreachable(String),
+    /// The server answered, but without a usable release.
+    NoRelease(String),
     /// The file that arrived is not the file that was published.
     Damaged(String),
     /// The new version could not be saved.
@@ -53,6 +55,9 @@ impl Failure {
             Failure::Unreachable(_) => {
                 "Couldn't get the update. Check the internet connection and try again."
             }
+            Failure::NoRelease(_) => {
+                "Connected, but no update is available right now. Try again later."
+            }
             Failure::Damaged(_) => "The download was damaged, so nothing was changed. Try again.",
             Failure::Storage(_) => "Couldn't save the update. Nothing was changed.",
         }
@@ -63,8 +68,18 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Failure::Unreachable(detail) => write!(f, "unreachable: {detail}"),
+            Failure::NoRelease(detail) => write!(f, "no usable release: {detail}"),
             Failure::Damaged(detail) => write!(f, "damaged download: {detail}"),
             Failure::Storage(error) => write!(f, "storage: {error}"),
+        }
+    }
+}
+
+impl From<ureq::Error> for Failure {
+    fn from(error: ureq::Error) -> Self {
+        match error {
+            ureq::Error::StatusCode(code) => Failure::NoRelease(format!("http status {code}")),
+            other => Failure::Unreachable(other.to_string()),
         }
     }
 }
@@ -96,22 +111,19 @@ pub fn run(
         .timeout_global(Some(Duration::from_secs(15 * 60)))
         .build()
         .into();
-    let unreachable = |error: ureq::Error| Failure::Unreachable(error.to_string());
 
     let text = agent
         .get(&manifest_url)
-        .call()
-        .map_err(unreachable)?
+        .call()?
         .body_mut()
-        .read_to_string()
-        .map_err(unreachable)?;
+        .read_to_string()?;
     let manifest: Manifest = serde_json::from_str(&text)
-        .map_err(|error| Failure::Unreachable(format!("manifest: {error}")))?;
+        .map_err(|error| Failure::NoRelease(format!("manifest: {error}")))?;
     if manifest.version <= *running {
         return Ok(Outcome::UpToDate);
     }
 
-    let mut response = agent.get(&manifest.url).call().map_err(unreachable)?;
+    let mut response = agent.get(&manifest.url).call()?;
     store.install(&manifest, response.body_mut().as_reader(), &mut progress)?;
     Ok(Outcome::Installed(manifest.version))
 }
@@ -384,6 +396,14 @@ mod tests {
         fixture.0.confirm().unwrap();
         assert_eq!(fixture.read("pending"), None);
         assert_eq!(fixture.releases(), ["1.1.0", "1.2.0"]);
+    }
+
+    #[test]
+    fn only_connection_problems_blame_the_internet() {
+        let missing = Failure::from(ureq::Error::StatusCode(404));
+        assert!(!missing.message().contains("internet"));
+        let offline = Failure::from(ureq::Error::HostNotFound);
+        assert!(offline.message().contains("internet"));
     }
 
     #[test]
