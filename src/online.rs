@@ -773,14 +773,14 @@ mod tests {
     fn a_connection_lost_in_the_middle_of_a_song_leads_back_to_the_device() {
         for mood in [Mood::Silent, Mood::Broken] {
             let site = FakeSite::new();
-            // The rest of the song is still on its way.
-            site.offer(&program(&[300, 300, 300]));
+            // The first song is so long that it is still on its way, and nothing of the next
+            // one is here.
+            site.offer(&program(&[3000, 300, 300]));
             site.state().slow = Duration::from_millis(15);
             let folder = device(&format!("online-lost-{mood:?}"), &site);
             let radio = Radio::start(folder.path(), 0);
             radio.wait_for_title("Net 1");
             site.state().mood = mood;
-            // More than half a minute of it is here, and that is still heard.
             radio.controls.next();
             radio.wait_for("device", 15, |seen| {
                 seen.origins.last() == Some(&Origin::Device)

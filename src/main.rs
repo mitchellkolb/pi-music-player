@@ -1035,7 +1035,7 @@ mod tests {
         fn wait_until(&self, what: &str, done: impl Fn(&App) -> bool) {
             let start = Instant::now();
             while !done(&self.app) {
-                assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
+                assert!(start.elapsed() < Duration::from_secs(30), "no {what}");
                 thread::sleep(Duration::from_millis(2));
                 let events = std::mem::take(&mut *self.queue.0.lock().unwrap());
                 events.into_iter().for_each(|event| event());

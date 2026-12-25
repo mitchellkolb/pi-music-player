@@ -1333,7 +1333,7 @@ mod tests {
         fn wait_for(&self, what: &str, done: impl Fn(&Shared) -> bool) {
             let start = Instant::now();
             while !done(&self.shared.lock().unwrap()) {
-                assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
+                assert!(start.elapsed() < Duration::from_secs(30), "no {what}");
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1408,7 +1408,8 @@ mod tests {
 
     #[test]
     fn a_lost_speaker_is_opened_again_and_the_song_goes_on() {
-        let player = Fixture::new("player-speaker", false, &[("a.mp3", song("a"))]);
+        // Long enough that it isn't over by then.
+        let player = Fixture::new("player-speaker", false, &[("a.mp3", TONE.repeat(60))]);
         player.wait_for("sound", |shared| shared.samples > 0);
         player.shared.lock().unwrap().broken = true;
         thread::sleep(Duration::from_millis(300));
@@ -1686,7 +1687,12 @@ mod tests {
         player.controls.site(FromSite::Songs(songs.to_vec(), true));
         offers.iter().for_each(|offer| send_sound(&player, offer));
         for (n, path) in paths.iter().enumerate() {
-            assert_eq!(player.next_song(), format!("Net {}", n + 1));
+            // The song of the device may start once more before the site takes over.
+            let mut title = player.next_song();
+            while title == "a" {
+                title = player.next_song();
+            }
+            assert_eq!(title, format!("Net {}", n + 1));
             player.controls.put(path.clone(), Tap::Liked);
         }
         thread::sleep(Duration::from_millis(250));

@@ -1,6 +1,6 @@
 [package]
 name = "pi-music-player"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -50,3 +50,10 @@ lto = "thin"
 # A fault in any thread ends the app, so systemd starts it again instead of leaving it half alive.
 panic = "abort"
 strip = true
+
+# Tests decode minutes of music, which takes too long on slow computers otherwise.
+[profile.dev.package.symphonia-core]
+opt-level = 3
+
+[profile.dev.package.symphonia-bundle-mp3]
+opt-level = 3

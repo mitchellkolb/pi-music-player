@@ -307,9 +307,11 @@ mod tests {
         let entered = Login::test("bob@example.com", "b");
         private.enter(&entered).unwrap();
         let file = folder.path().join(ENTERED);
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        // Permissions wouldn't stop an administrator, but nobody can read a folder as a file.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
         assert!(private.login().is_err());
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_dir(&file).unwrap();
         for text in [
             "",
             "{",
