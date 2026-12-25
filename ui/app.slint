@@ -1,3 +1,97 @@
+import { Theme, Button, Page, Touches } from "widgets.slint";
+import { PlayerScreen } from "player.slint";
+
+export enum Screen { player, settings, update }
+
+component SettingsList inherits Page {
+    in property <string> version;
+    callback open-update();
+
+    title: "Settings";
+
+    Button {
+        x: 32px;
+        y: 104px;
+        width: 960px;
+        height: 88px;
+        clicked => { root.open-update(); }
+
+        Text {
+            x: 28px;
+            text: "Software update";
+            color: Theme.text;
+            font-size: 28px;
+            font-weight: 600;
+        }
+
+        Text {
+            x: parent.width - self.width - 28px;
+            text: "Version " + root.version;
+            color: Theme.quiet;
+            font-size: 24px;
+        }
+    }
+}
+
+component UpdatePage inherits Page {
+    in property <string> version;
+    in property <bool> can-update;
+    in property <bool> updating;
+    in property <float> progress;
+    in property <string> message;
+    callback update();
+
+    title: "Software update";
+
+    Text {
+        y: 120px;
+        text: "Version " + root.version;
+        color: Theme.text;
+        font-size: 34px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 184px;
+        width: 860px;
+        height: 76px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        color: Theme.quiet;
+        font-size: 24px;
+        text: !root.can-update ? "Updates only work on the player itself."
+            : root.message != "" ? root.message
+            : "Press Update to get the newest version. The player restarts when it's done.";
+    }
+
+    Button {
+        x: (parent.width - self.width) / 2;
+        y: 300px;
+        width: 360px;
+        height: 112px;
+        main: true;
+        enabled: root.can-update && !root.updating;
+        label: root.updating ? "Updating…" : "Update";
+        font-size: 34px;
+        clicked => { root.update(); }
+    }
+
+    if root.updating: Rectangle {
+        y: 448px;
+        width: 360px;
+        height: 12px;
+        border-radius: 6px;
+        background: Theme.button;
+
+        Rectangle {
+            x: 0;
+            width: parent.width * root.progress;
+            border-radius: 6px;
+            background: Theme.main;
+        }
+    }
+}
+
 export component App inherits Window {
     in property <string> version;
     in property <bool> can-update;
@@ -6,85 +100,68 @@ export component App inherits Window {
     in property <string> update-message;
     callback update();
 
+    in property <string> song-title;
+    in property <string> song-artist;
+    in property <string> song-album;
+    in property <image> artwork;
+    in property <bool> has-artwork;
+    in property <bool> playing: true;
+    in property <string> notice;
+    callback previous();
+    callback play-pause();
+    callback next();
+
+    in-out property <Screen> screen: Screen.player;
+
     title: "Pi Music Player";
     preferred-width: 1024px;
     preferred-height: 600px;
-    background: #12151c;
-    default-font-size: 22px;
+    background: Theme.background;
+    default-font-size: 24px;
 
-    Rectangle {
-        x: 0;
-        y: 0;
+    if root.screen == Screen.player: PlayerScreen {
         width: 100%;
-        height: 64px;
-        background: #1d222d;
-
-        Text {
-            x: 24px;
-            text: "Pi Music Player";
-            color: #f2f4f8;
-            font-weight: 600;
-        }
-
-        Text {
-            x: parent.width - self.width - 24px;
-            text: "Version " + root.version;
-            color: #a9b2c3;
-        }
+        height: 100%;
+        song-title: root.song-title;
+        song-artist: root.song-artist;
+        song-album: root.song-album;
+        artwork: root.artwork;
+        has-artwork: root.has-artwork;
+        playing: root.playing;
+        notice: root.notice;
+        previous => { root.previous(); }
+        play-pause => { root.play-pause(); }
+        next => { root.next(); }
+        open-settings => { root.screen = Screen.settings; }
     }
 
-    Text {
-        y: 170px;
-        text: "Software update";
-        color: #f2f4f8;
-        font-size: 40px;
-        font-weight: 600;
+    if root.screen == Screen.settings: SettingsList {
+        width: 100%;
+        height: 100%;
+        version: root.version;
+        back => { root.screen = Screen.player; }
+        open-update => { root.screen = Screen.update; }
     }
 
-    Text {
-        y: 240px;
-        width: 860px;
-        height: 60px;
-        horizontal-alignment: center;
-        wrap: word-wrap;
-        color: #a9b2c3;
-        text: !root.can-update ? "Updates only work on the player itself."
-            : root.update-message != "" ? root.update-message
-            : "Press Update to get the newest version. The player restarts when it's done.";
+    if root.screen == Screen.update: UpdatePage {
+        width: 100%;
+        height: 100%;
+        version: root.version;
+        can-update: root.can-update;
+        updating: root.updating;
+        progress: root.update-progress;
+        message: root.update-message;
+        update => { root.update(); }
+        back => { root.screen = Screen.settings; }
     }
 
-    Rectangle {
-        y: 330px;
-        width: 360px;
-        height: 110px;
-        border-radius: 16px;
-        background: !area.enabled ? #2a3040 : area.pressed ? #1f8a55 : #27a567;
-
-        Text {
-            text: root.updating ? "Updating…" : "Update";
-            color: area.enabled ? white : #a9b2c3;
-            font-size: 32px;
-            font-weight: 600;
-        }
-
-        area := TouchArea {
-            enabled: root.can-update && !root.updating;
-            clicked => { root.update(); }
-        }
-    }
-
-    if root.updating: Rectangle {
-        y: 470px;
-        width: 360px;
-        height: 8px;
-        border-radius: 4px;
-        background: #2a3040;
-
-        Rectangle {
-            x: 0;
-            width: parent.width * root.update-progress;
-            border-radius: 4px;
-            background: #27a567;
-        }
+    // Settings that nobody is using go back to the player, except during an update.
+    property <int> touches: Touches.count;
+    changed touches => { leave-settings.restart(); }
+    changed screen => { leave-settings.restart(); }
+    leave-settings := Timer {
+        interval: 120s;
+        running: root.screen != Screen.player && !root.updating;
+        triggered => { root.screen = Screen.player; }
     }
 }

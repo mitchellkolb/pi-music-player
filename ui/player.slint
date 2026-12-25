@@ -1,0 +1,243 @@
+import { Theme, Button } from "widgets.slint";
+
+component SkipButton inherits Button {
+    in property <string> word;
+    in property <bool> forwards;
+
+    Path {
+        x: root.forwards ? 144px : 24px;
+        width: 32px;
+        height: 36px;
+        viewbox-width: 32;
+        viewbox-height: 36;
+        commands: root.forwards
+            ? "M 0 0 L 25 18 L 0 36 Z M 26 0 L 32 0 L 32 36 L 26 36 Z"
+            : "M 32 0 L 7 18 L 32 36 Z M 0 0 L 6 0 L 6 36 L 0 36 Z";
+        fill: Theme.arrow;
+    }
+
+    Text {
+        x: root.forwards ? 24px : 72px;
+        width: 104px;
+        horizontal-alignment: center;
+        text: root.word;
+        color: Theme.text;
+        font-size: 32px;
+        font-weight: 600;
+    }
+}
+
+/// Shown when a song has no artwork.
+component MusicNote inherits Rectangle {
+    width: 128px;
+    height: 144px;
+
+    for right in [false, true]: Rectangle {
+        x: right ? 72px : 0;
+        width: 56px;
+        height: 100%;
+
+        // Stem and head.
+        Rectangle {
+            x: 40px;
+            y: 0;
+            width: 14px;
+            height: 120px;
+            background: Theme.arrow;
+        }
+
+        Rectangle {
+            x: 0;
+            y: 104px;
+            width: 54px;
+            height: 40px;
+            border-radius: 20px;
+            background: Theme.arrow;
+        }
+    }
+
+    Rectangle {
+        x: 40px;
+        y: 0;
+        width: 86px;
+        height: 28px;
+        background: Theme.arrow;
+    }
+}
+
+export component PlayerScreen inherits Rectangle {
+    in property <string> song-title;
+    in property <string> song-artist;
+    in property <string> song-album;
+    in property <image> artwork;
+    in property <bool> has-artwork;
+    in property <bool> playing;
+    in property <string> notice;
+    callback previous();
+    callback play-pause();
+    callback next();
+    callback open-settings();
+
+    background: Theme.background;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 72px;
+        background: Theme.bar;
+
+        Text {
+            text: "Offline";
+            color: Theme.quiet;
+            font-size: 24px;
+        }
+
+        Button {
+            x: 904px;
+            y: 0;
+            width: 120px;
+            height: 72px;
+            border-radius: 0;
+            clicked => { root.open-settings(); }
+
+            Path {
+                width: 44px;
+                height: 44px;
+                viewbox-width: 100;
+                viewbox-height: 100;
+                fill-rule: evenodd;
+                commands: "M 40.4 15.3 L 42.4 2.6 L 57.6 2.6 L 59.6 15.3 L 67.7 18.7 L 78.1 11.1 L 88.9 21.9 L 81.3 32.3 L 84.7 40.4 L 97.4 42.4 L 97.4 57.6 L 84.7 59.6 L 81.3 67.7 L 88.9 78.1 L 78.1 88.9 L 67.7 81.3 L 59.6 84.7 L 57.6 97.4 L 42.4 97.4 L 40.4 84.7 L 32.3 81.3 L 21.9 88.9 L 11.1 78.1 L 18.7 67.7 L 15.3 59.6 L 2.6 57.6 L 2.6 42.4 L 15.3 40.4 L 18.7 32.3 L 11.1 21.9 L 21.9 11.1 L 32.3 18.7 Z M 50 34 A 16 16 0 1 0 50 66 A 16 16 0 1 0 50 34 Z";
+                fill: Theme.text;
+            }
+        }
+    }
+
+    Rectangle {
+        x: 32px;
+        y: 92px;
+        width: 320px;
+        height: 320px;
+        border-width: 4px;
+        border-color: Theme.frame;
+        background: Theme.bar;
+
+        if root.has-artwork: Image {
+            width: parent.width - 8px;
+            height: parent.height - 8px;
+            source: root.artwork;
+            image-fit: contain;
+        }
+
+        if !root.has-artwork: MusicNote { }
+    }
+
+    Text {
+        x: 32px;
+        y: 428px;
+        width: 320px;
+        height: 32px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.song-title == "" ? "" : "Playing from this device";
+        color: Theme.quiet;
+        font-size: 20px;
+    }
+
+    if root.notice == "": Rectangle {
+        x: 384px;
+        y: 172px;
+        width: 608px;
+        height: 132px;
+
+        Text {
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 50px;
+            vertical-alignment: center;
+            overflow: elide;
+            text: root.song-artist;
+            color: Theme.artist;
+            font-size: 38px;
+            font-weight: 600;
+        }
+
+        Text {
+            x: 0;
+            y: 50px;
+            width: 100%;
+            height: 46px;
+            vertical-alignment: center;
+            overflow: elide;
+            text: root.song-title;
+            color: Theme.text;
+            font-size: 34px;
+        }
+
+        Text {
+            x: 0;
+            y: 96px;
+            width: 100%;
+            height: 36px;
+            vertical-alignment: center;
+            overflow: elide;
+            text: root.song-album;
+            color: Theme.quiet;
+            font-size: 24px;
+        }
+    }
+
+    if root.notice != "": Text {
+        x: 384px;
+        y: 172px;
+        width: 608px;
+        height: 132px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        text: root.notice;
+        color: Theme.text;
+        font-size: 34px;
+    }
+
+    SkipButton {
+        x: 384px;
+        y: 344px;
+        width: 200px;
+        height: 104px;
+        word: "Back";
+        clicked => { root.previous(); }
+    }
+
+    Button {
+        x: 620px;
+        y: 328px;
+        width: 136px;
+        height: 136px;
+        border-radius: 68px;
+        main: true;
+        clicked => { root.play-pause(); }
+
+        Path {
+            x: root.playing ? 42px : 48px;
+            width: 52px;
+            height: 60px;
+            viewbox-width: 52;
+            viewbox-height: 60;
+            commands: root.playing
+                ? "M 0 0 L 18 0 L 18 60 L 0 60 Z M 34 0 L 52 0 L 52 60 L 34 60 Z"
+                : "M 0 0 L 52 30 L 0 60 Z";
+            fill: Theme.main-text;
+        }
+    }
+
+    SkipButton {
+        x: 792px;
+        y: 344px;
+        width: 200px;
+        height: 104px;
+        word: "Skip";
+        forwards: true;
+        clicked => { root.next(); }
+    }
+}
