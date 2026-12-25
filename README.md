@@ -186,10 +186,11 @@ Without it, the player says that the desktop can't be opened and plays on.
 ## Release an update
 
 1. Change `version` in `Cargo.toml`, run `cargo build`, and commit.
-2. Tag that commit with the same version, for example `git tag v0.8.1`.
-3. Push both: `git push origin main v0.8.1`.
+2. Tag that commit with the same version, for example `git tag v0.8.2`.
+3. Push `main`, wait until GitHub Actions has tested it, then push the tag:
+   `git push origin v0.8.2`.
 
-GitHub Actions tests, builds and publishes it. Players then get it from their Update button.
+GitHub Actions tests it again, builds it and publishes it. Players then get it from their Update button.
 
 ## How updates stay safe
 

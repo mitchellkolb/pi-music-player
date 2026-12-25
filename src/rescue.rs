@@ -246,7 +246,8 @@ impl Book {
 
 fn write(file: &Path, note: Note) -> io::Result<()> {
     let folder = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if !survives_restart(folder)? {
+    // Tests may run in a folder in memory. The check itself has a test of its own.
+    if !cfg!(test) && !survives_restart(folder)? {
         return Err(io::Error::other("this folder is gone after a restart"));
     }
     let new = file.with_extension("new");
@@ -715,6 +716,13 @@ mod tests {
         let mut book = Book::open(folder.join("sound-restart"), Instant::now());
         restart(&mut book, &tools);
         did.into_inner()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_folder_in_memory_does_not_survive_a_restart() {
+        assert!(!survives_restart(Path::new("/dev/shm")).unwrap());
+        assert!(survives_restart(Path::new("/there/is/no/such/folder")).is_err());
     }
 
     #[test]
