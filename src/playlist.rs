@@ -19,6 +19,22 @@ pub enum Tap {
     Disliked,
 }
 
+impl Tap {
+    /// As it is saved.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Neither => "neither",
+            Self::Liked => "liked",
+            Self::Disliked => "disliked",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let all = [Self::Neither, Self::Liked, Self::Disliked];
+        all.into_iter().find(|tap| tap.name() == name)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum List {
     /// Every song that isn't disliked.
@@ -50,11 +66,13 @@ pub struct Playlist {
     position: usize,
     /// Songs that don't come up again until all the others have.
     played: HashSet<PathBuf>,
-    /// Taps made since the start, with their turns. They are newer than anything the library
-    /// says.
-    tapped: HashMap<PathBuf, (Option<Tap>, i64)>,
+    /// Taps that the library doesn't know yet, with their turns and numbers. They are newer
+    /// than anything it says.
+    tapped: HashMap<PathBuf, (Option<Tap>, i64, u64)>,
     /// The highest turn so far.
     turn: i64,
+    /// How many taps there were.
+    taps: u64,
 }
 
 impl Default for Playlist {
@@ -69,13 +87,16 @@ impl Default for Playlist {
             played: HashSet::new(),
             tapped: HashMap::new(),
             turn: 0,
+            taps: 0,
         }
     }
 }
 
 impl Playlist {
     /// Replaces what is known about the songs. The current song stays the current one.
-    pub fn set_songs(&mut self, mut songs: Vec<Entry>) {
+    /// `seen` is how many of the taps the library knew when it said this.
+    pub fn set_songs(&mut self, mut songs: Vec<Entry>, seen: u64) {
+        self.tapped.retain(|_, (.., number)| *number > seen);
         for song in &mut songs {
             self.turn = self.turn.max(song.turn);
             if let Some(tapped) = self.tapped.get(&song.path) {
@@ -131,9 +152,20 @@ impl Playlist {
         self.songs[*self.places.get(path)?].tap
     }
 
+    pub fn has_file(&self, path: &Path) -> bool {
+        self.places.contains_key(path)
+    }
+
+    /// A tap that the library doesn't know yet, also for a song that isn't on the device.
+    pub fn new_tap(&self, path: &Path) -> Option<Option<Tap>> {
+        self.tapped.get(path).map(|(tap, ..)| *tap)
+    }
+
     pub fn set_tap(&mut self, path: &Path, tap: Option<Tap>) {
         self.turn += 1;
-        self.tapped.insert(path.to_owned(), (tap, self.turn));
+        self.taps += 1;
+        self.tapped
+            .insert(path.to_owned(), (tap, self.turn, self.taps));
         if let Some(place) = self.places.get(path) {
             let song = &mut self.songs[*place];
             (song.tap, song.turn) = (tap, self.turn);
@@ -265,7 +297,7 @@ mod tests {
             path: n.to_string().into(),
             ..Entry::default()
         };
-        playlist.set_songs((0..count).map(song).collect());
+        playlist.set_songs((0..count).map(song).collect(), 0);
         playlist.next();
         playlist
     }
@@ -405,7 +437,7 @@ mod tests {
             ..Entry::default()
         });
         let old = old.collect();
-        playlist.set_songs(old);
+        playlist.set_songs(old, 0);
         assert_eq!(current(&playlist), playing);
         assert_eq!(playlist.tap(Path::new("3")), Some(Tap::Disliked));
         assert_eq!(playlist.tap(Path::new("4")), Some(Tap::Liked));
@@ -480,10 +512,10 @@ mod tests {
         };
         let known = vec![entry("a", 7), entry("b", 90), entry("c", 8)];
         let mut playlist = Playlist::default();
-        playlist.set_songs(known.clone());
+        playlist.set_songs(known.clone(), 0);
         playlist.set_tap(Path::new("a"), Some(Tap::Liked));
         // The library says once more what it has, and hasn't saved the last tap yet.
-        playlist.set_songs(known);
+        playlist.set_songs(known, 0);
         let songs = playlist.tapped(Tap::Liked).into_iter();
         let songs: Vec<_> = songs.map(|song| song.path.clone()).collect();
         assert_eq!(songs, ["a", "b", "c"].map(PathBuf::from));
@@ -494,9 +526,9 @@ mod tests {
             tap: None,
             ..entry(name, 0)
         });
-        playlist.set_songs(unknown.to_vec());
+        playlist.set_songs(unknown.to_vec(), 0);
         playlist.set_tap(Path::new("c"), Some(Tap::Liked));
-        playlist.set_songs(vec![entry("a", 7), entry("b", 8), entry("c", 9)]);
+        playlist.set_songs(vec![entry("a", 7), entry("b", 8), entry("c", 9)], 0);
         let songs = playlist.tapped(Tap::Liked).into_iter();
         let songs: Vec<_> = songs.map(|song| song.path.clone()).collect();
         assert_eq!(songs, ["c", "b", "a"].map(PathBuf::from));

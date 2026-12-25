@@ -1,0 +1,144 @@
+import { Theme, Button, Page, Touches } from "widgets.slint";
+
+/// Shows which account is used for the online music, and whether it works.
+export component AccountPage inherits Page {
+    /// Whether the online music is set up on this device at all.
+    in property <bool> available;
+    /// Partly hidden. Empty without an account.
+    in property <string> email;
+    in property <string> state;
+    /// Whether there is another account to go back to.
+    in property <bool> has-original;
+    /// Whether somebody has to allow one try first.
+    in property <bool> needs-try;
+    callback enter();
+    callback try();
+    callback use-original();
+
+    title: "Account";
+
+    Text {
+        y: 124px;
+        width: 900px;
+        horizontal-alignment: center;
+        overflow: elide;
+        text: !root.available ? "Online music isn't set up"
+            : root.email != "" ? root.email : "No account";
+        color: Theme.text;
+        font-size: 34px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 188px;
+        width: 860px;
+        height: 108px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        text: !root.available ? "The player plays the songs on this device." : root.state;
+        color: Theme.quiet;
+        font-size: 24px;
+    }
+
+    if root.available && root.needs-try: Button {
+        x: (parent.width - self.width) / 2;
+        y: 316px;
+        width: 480px;
+        height: 104px;
+        label: "Try this account once";
+        font-size: 30px;
+        clicked => { root.try(); }
+    }
+
+    if root.available: Button {
+        x: (parent.width - self.width) / 2;
+        y: root.needs-try ? 440px : 316px;
+        width: 480px;
+        height: 104px;
+        label: root.email != "" ? "Enter another account" : "Enter an account";
+        font-size: 30px;
+        clicked => { root.enter(); }
+    }
+
+    // There is no room for three, and after the try it is back.
+    if root.available && root.has-original && !root.needs-try: Button {
+        x: (parent.width - self.width) / 2;
+        y: 440px;
+        width: 480px;
+        height: 104px;
+        label: "Use the original account";
+        font-size: 30px;
+        clicked => { root.use-original(); }
+    }
+}
+
+/// Says that the device is about to restart, because its sound system hangs.
+export component RestartPage inherits Rectangle {
+    background: Theme.background;
+
+    // Any touch counts as somebody being there, which puts it off.
+    TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { Touches.count += 1; }
+        }
+    }
+
+    Text {
+        y: 160px;
+        text: "The sound has stopped working";
+        color: Theme.text;
+        font-size: 40px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 240px;
+        width: 820px;
+        height: 170px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        text: "The player restarts now to bring it back. That can take a few minutes, and nothing is lost.\nTouch the screen if you want it to wait.";
+        color: Theme.text;
+        font-size: 28px;
+    }
+}
+
+/// Covers the player until somebody has read it.
+export component NoRoomPage inherits Rectangle {
+    callback read();
+
+    background: Theme.background;
+
+    // Nothing underneath can be touched.
+    TouchArea { }
+
+    Text {
+        y: 96px;
+        text: "Space is running out";
+        color: Theme.text;
+        font-size: 40px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 176px;
+        width: 820px;
+        height: 170px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        text: "The SD card is almost full, so new songs can't be saved any more. The music goes on as usual.\nTo save more songs, get a bigger SD card.";
+        color: Theme.text;
+        font-size: 28px;
+    }
+
+    Button {
+        x: (parent.width - self.width) / 2;
+        y: 400px;
+        width: 360px;
+        height: 120px;
+        main: true;
+        label: "OK";
+        font-size: 36px;
+        clicked => { root.read(); }
+    }
+}

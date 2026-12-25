@@ -3,18 +3,24 @@ import { PlayerScreen } from "player.slint";
 import { BluetoothPage, BluetoothSpeaker, SpeakerPage } from "speaker.slint";
 import { NetworkTap, QuestionPage, WifiNetwork, WifiPage } from "wifi.slint";
 import { ListedSong, SongsPage, StoragePage } from "library.slint";
+import { AccountPage, NoRoomPage, RestartPage } from "account.slint";
 import { KeyboardLayer, KeyboardShift, PasswordPage, SpecialKey } from "keyboard.slint";
 
 export { BluetoothSpeaker, KeyboardLayer, KeyboardShift, ListedSong, NetworkTap, SpecialKey, WifiNetwork }
 
 export enum Screen {
     player, settings, speaker, bluetooth, wifi, password, join-open, forget, liked, disliked,
-    storage, update
+    account, email, account-password, new-account, original-account, storage, update
 }
+
+/// What the keyboard is for.
+export enum Typing { wifi, email, password }
 
 component SettingsList inherits Page {
     in property <string> version;
     in property <bool> shuffle;
+    in property <bool> offline-only;
+    in property <string> account;
     in property <string> output;
     in property <string> network;
     in property <string> liked;
@@ -27,6 +33,7 @@ component SettingsList inherits Page {
     /// How far the list was scrolled.
     in-out property <length> place;
     callback toggle-shuffle();
+    callback toggle-offline-only();
     callback open(Screen);
     callback leave();
 
@@ -37,7 +44,7 @@ component SettingsList inherits Page {
     list := Scroller {
         y: 72px;
         height: 528px;
-        content-height: 952px;
+        content-height: 1176px;
 
         init => { self.content-y = root.place; }
 
@@ -80,6 +87,27 @@ component SettingsList inherits Page {
 
         Row {
             y: 360px;
+            name: "Offline only";
+            list-moving: list.moving;
+            clicked => { root.toggle-offline-only(); }
+
+            Text {
+                x: 360px;
+                width: 440px;
+                horizontal-alignment: right;
+                text: root.offline-only ? "Only songs on this device" : "Off";
+                color: Theme.quiet;
+                font-size: 24px;
+            }
+
+            Switch {
+                x: 832px;
+                on: root.offline-only;
+            }
+        }
+
+        Row {
+            y: 472px;
             name: "Liked songs";
             value: root.liked;
             list-moving: list.moving;
@@ -87,7 +115,7 @@ component SettingsList inherits Page {
         }
 
         Row {
-            y: 472px;
+            y: 584px;
             name: "Disliked songs";
             value: root.disliked;
             list-moving: list.moving;
@@ -95,7 +123,15 @@ component SettingsList inherits Page {
         }
 
         Row {
-            y: 584px;
+            y: 696px;
+            name: "Account";
+            value: root.account;
+            list-moving: list.moving;
+            clicked => { root.open(Screen.account); }
+        }
+
+        Row {
+            y: 808px;
             name: "Storage";
             value: root.free == "" ? "" : root.free + " free";
             list-moving: list.moving;
@@ -103,7 +139,7 @@ component SettingsList inherits Page {
         }
 
         Row {
-            y: 696px;
+            y: 920px;
             name: "Software update";
             value: "Version " + root.version;
             list-moving: list.moving;
@@ -112,7 +148,7 @@ component SettingsList inherits Page {
 
         Rectangle {
             x: 32px;
-            y: 808px;
+            y: 1032px;
             width: 960px;
             height: 120px;
             border-radius: 12px;
@@ -233,6 +269,9 @@ export component App inherits Window {
     in property <string> song-album;
     in property <image> artwork;
     in property <bool> has-artwork;
+    /// Whether the song comes from the music site, and what happens to it.
+    in property <bool> online;
+    in property <string> origin;
     in property <bool> playing: true;
     in property <string> notice;
     callback previous();
@@ -243,6 +282,7 @@ export component App inherits Window {
     in-out property <bool> undo-offered;
     in property <bool> liked-list;
     in-out property <bool> shuffle: true;
+    in-out property <bool> offline-only;
     in-out property <float> volume;
     /// Whether a choice could not be saved so far.
     in property <bool> unsaved;
@@ -251,6 +291,7 @@ export component App inherits Window {
     callback undo();
     callback choose-list(bool);
     callback choose-shuffle(bool);
+    callback choose-offline-only(bool);
     callback choose-volume(float);
 
     in property <bool> bluetooth-chosen;
@@ -294,6 +335,31 @@ export component App inherits Window {
     in property <string> songs-size;
     in property <string> songs-count;
     callback look-at-storage();
+
+    in property <bool> account-available;
+    in property <string> account-email;
+    in property <string> account-state;
+    in property <bool> account-has-original;
+    in property <bool> account-needs-try;
+    /// The email that was typed.
+    in property <string> new-email;
+    callback email-typed();
+    callback password-typed();
+    callback enter-account();
+    callback use-original-account();
+    callback try-account();
+    callback begin-typing(Typing);
+
+    /// There is no room for new songs, and nobody has read that yet.
+    in-out property <bool> no-room;
+    callback no-room-read();
+    callback look-for-room();
+
+    /// The device restarts in a moment.
+    in property <bool> restarting;
+    callback touched();
+    callback update-changed(bool);
+    changed updating => { root.update-changed(root.updating); }
 
     in-out property <bool> leaving;
     in-out property <string> leaving-message;
@@ -384,6 +450,8 @@ export component App inherits Window {
         song-album: root.song-album;
         artwork: root.artwork;
         has-artwork: root.has-artwork;
+        online: root.online;
+        origin: root.origin;
         playing: root.playing;
         notice: root.message != "" ? root.message : root.notice;
         liked: root.liked;
@@ -426,6 +494,13 @@ export component App inherits Window {
             root.shuffle = !root.shuffle;
             root.choose-shuffle(root.shuffle);
         }
+        offline-only: root.offline-only;
+        toggle-offline-only => {
+            root.offline-only = !root.offline-only;
+            root.choose-offline-only(root.offline-only);
+        }
+        account: !root.account-available ? "Not set up"
+            : root.account-email != "" ? root.account-email : "None";
         liked: root.liked-count;
         disliked: root.disliked-count;
         free: root.free-space;
@@ -530,7 +605,9 @@ export component App inherits Window {
     if root.screen == Screen.password: PasswordPage {
         width: 100%;
         height: 100%;
-        name: root.network.name;
+        title: "Wi-Fi password";
+        prompt: "Password for " + root.network.name;
+        waiting: "Connecting to " + root.network.name + "…";
         shown: root.password;
         readable: root.password-readable;
         possible: root.password-possible;
@@ -588,6 +665,81 @@ export component App inherits Window {
         back => { root.screen = Screen.wifi; }
     }
 
+    if root.screen == Screen.account: AccountPage {
+        width: 100%;
+        height: 100%;
+        available: root.account-available;
+        email: root.account-email;
+        state: root.account-state;
+        has-original: root.account-has-original;
+        needs-try: root.account-needs-try;
+        try => { root.try-account(); }
+        enter => { root.screen = Screen.email; }
+        use-original => { root.screen = Screen.original-account; }
+        back => { root.screen = Screen.settings; }
+    }
+
+    if root.screen == Screen.email || root.screen == Screen.account-password: PasswordPage {
+        property <bool> is-email: root.screen == Screen.email;
+
+        width: 100%;
+        height: 100%;
+        title: self.is-email ? "Email" : "Password";
+        prompt: self.is-email ? "The email address of the account" : "Password for " + root.new-email;
+        email: self.is-email;
+        action: "Next";
+        shown: root.password;
+        readable: root.password-readable;
+        possible: root.password-possible;
+        hint: root.password-hint;
+        top: root.top-keys;
+        middle: root.middle-keys;
+        bottom: root.bottom-keys;
+        layer: root.keyboard-layer;
+        shift: root.keyboard-shift;
+        type(key) => { root.type-key(key); }
+        press(key) => { root.press-key(key); }
+        show(readable) => { root.show-password(readable); }
+        connect => {
+            if self.is-email {
+                root.email-typed();
+                root.screen = Screen.account-password;
+            } else {
+                root.password-typed();
+                root.screen = Screen.new-account;
+            }
+        }
+        back => { root.screen = self.is-email ? Screen.account : Screen.email; }
+    }
+
+    if root.screen == Screen.new-account: QuestionPage {
+        width: 100%;
+        height: 100%;
+        title: "Use this account?";
+        name: root.new-email;
+        question: "The player signs in with it from now on. If it is another account than before, the likes and dislikes on this device are cleared once that works, and those of the new account take their place.";
+        yes: "Use it";
+        accept => {
+            root.enter-account();
+            root.screen = Screen.account;
+        }
+        back => { root.screen = Screen.account; }
+    }
+
+    if root.screen == Screen.original-account: QuestionPage {
+        width: 100%;
+        height: 100%;
+        title: "Use the original account?";
+        name: "Back to the first account";
+        question: "The email and password entered here are forgotten. If the accounts differ, the likes and dislikes on this device are cleared once signing in works, and those of the original account take their place.";
+        yes: "Use it";
+        accept => {
+            root.use-original-account();
+            root.screen = Screen.account;
+        }
+        back => { root.screen = Screen.account; }
+    }
+
     if root.screen == Screen.update: UpdatePage {
         width: 100%;
         height: 100%;
@@ -600,16 +752,45 @@ export component App inherits Window {
         back => { root.screen = Screen.settings; }
     }
 
+    if root.no-room && root.screen == Screen.player: NoRoomPage {
+        width: 100%;
+        height: 100%;
+        read => {
+            root.no-room = false;
+            root.no-room-read();
+        }
+    }
+
+    if root.restarting: RestartPage {
+        width: 100%;
+        height: 100%;
+    }
+
+    Timer {
+        interval: 60s;
+        running: true;
+        triggered => { root.look-for-room(); }
+    }
+
     // Settings that nobody is using go back to the player, but not while somebody waits for an
     // update, a speaker or a network. Whoever is in the middle of a password may have gone to
     // look it up.
     property <int> touches: Touches.count;
-    changed touches => { leave-settings.restart(); }
+    changed touches => {
+        leave-settings.restart();
+        root.touched();
+    }
     changed screen => {
         leave-settings.restart();
         if root.screen != Screen.bluetooth { root.leave-bluetooth(); }
         root.show-networks(root.screen == Screen.wifi);
-        if root.screen != Screen.password { root.clear-password(); }
+        if root.screen == Screen.email {
+            root.begin-typing(Typing.email);
+        } else if root.screen == Screen.account-password {
+            root.begin-typing(Typing.password);
+        } else if root.screen != Screen.password {
+            root.clear-password();
+        }
         if root.screen == Screen.settings || root.screen == Screen.player { root.clear-wifi-message(); }
         if root.screen == Screen.settings || root.screen == Screen.storage { root.look-at-storage(); }
         if root.screen == Screen.liked || root.screen == Screen.disliked {

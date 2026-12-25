@@ -1,24 +1,37 @@
+mod account;
 mod audio;
 mod bluetooth;
 mod chooser;
 mod clock;
 mod desktop;
+#[cfg(test)]
+mod fake_site;
+mod favorites;
 mod joiner;
 mod keeper;
 mod keyboard;
 mod library;
 mod line;
+mod marks;
 mod network;
+mod online;
 mod player;
 mod playlist;
+mod program;
 #[cfg(target_os = "linux")]
 mod pulse;
+mod relay;
+mod rescue;
+mod shelf;
+mod site;
 mod song;
 mod speaker;
 mod storage;
+mod stream;
 mod systemd;
 #[cfg(test)]
 mod testing;
+mod text;
 mod update;
 mod volume;
 mod wifi;
@@ -27,20 +40,26 @@ use std::{
     cell::RefCell,
     env,
     error::Error,
-    fs,
+    fs, mem,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
+use account::{Login, Private};
 use desktop::Desktop;
 use joiner::End;
 use keeper::News;
-use keyboard::{Keyboard, Layer, Shift, Special};
-use player::{Controls, Event, Notice};
+use keyboard::{Keyboard, Layer, Purpose, Shift, Special};
+use player::{Controls, Event, Notice, Origin};
 use playlist::{Entry, List, Tap};
+use relay::State;
 use semver::Version;
 use slint::{
     Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
@@ -55,6 +74,8 @@ slint::include_modules!();
 const TRIAL: Duration = Duration::from_secs(20);
 /// Holds the database. Songs are in `songs` inside it, a folder or a link to one.
 const DATA: &str = "/var/lib/pi-music";
+/// In bytes. Anything larger takes the Pi a while to decode.
+const LARGE_PICTURE: usize = 300 * 1024;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let version: Version = env!("CARGO_PKG_VERSION").parse()?;
@@ -84,8 +105,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    start_music(&app);
-    start_wifi(&app);
+    let keyboard = start_keyboard(&app);
+    start_music(&app, &keyboard);
+    start_wifi(&app, keyboard);
     let weak = app.as_weak();
     clock::start(move |time| {
         let _ = weak.upgrade_in_event_loop(move |app| app.set_clock(time.into()));
@@ -140,8 +162,9 @@ fn start_snapshots(app: &App) -> Option<Timer> {
 /// Starts everything that has to do with the music and connects it to the screen. Each part
 /// has a thread of its own, so that the screen never waits and the music goes on whatever
 /// happens to the rest.
-fn start_music(app: &App) {
+fn start_music(app: &App, keyboard: &Rc<RefCell<Keyboard>>) {
     let (save, changes) = mpsc::channel();
+    let (site, inbox) = online::prepare();
 
     let weak = app.as_weak();
     let show_level = move |level| {
@@ -149,11 +172,22 @@ fn start_music(app: &App) {
     };
     let volume = volume::start(show_level, save.clone());
 
-    let weak = app.as_weak();
-    let show_event = move |event| {
-        let _ = weak.upgrade_in_event_loop(show(event));
+    let data = env::var_os("PI_MUSIC_DATA").map_or_else(|| DATA.into(), PathBuf::from);
+    let songs = env::var_os("PI_MUSIC_SONGS").map_or_else(|| data.join("songs"), PathBuf::from);
+    let (flushed, saved) = mpsc::channel();
+    let desktop = Desktop::new(save.clone(), saved);
+    let unsaved = Arc::new(AtomicBool::new(false));
+    let rescue = start_rescue(app, &data, desktop.clone(), unsaved.clone());
+
+    let mut show_event = start_screen(app);
+    let show_event = move |event| match event {
+        Event::Sound(sound) => rescue.sound(sound),
+        event => show_event(event),
     };
-    let controls = player::start(audio::open, show_event, save.clone());
+    let controls = player::start(audio::open, show_event, save.clone(), {
+        let site = site.clone();
+        move |say| site.say(say)
+    });
     let speaker = start_speaker(app, save.clone());
     start_lists(app, controls.clone());
 
@@ -176,10 +210,36 @@ fn start_music(app: &App) {
     let slider = volume.clone();
     app.on_choose_volume(move |level| slider.set(level));
 
-    let data = env::var_os("PI_MUSIC_DATA").map_or_else(|| DATA.into(), PathBuf::from);
-    let songs = env::var_os("PI_MUSIC_SONGS").map_or_else(|| data.join("songs"), PathBuf::from);
-    let (flushed, saved) = mpsc::channel();
-    start_desktop(app, Desktop::new(save, saved), desktop::start);
+    // Whatever is tapped on the screen is newer than what was saved.
+    let chosen = Arc::new(AtomicBool::new(false));
+    let (buttons, switch, changed, keep) =
+        (controls.clone(), site.clone(), chosen.clone(), save.clone());
+    app.on_choose_offline_only(move |on| {
+        changed.store(true, Ordering::Relaxed);
+        buttons.offline_only(on);
+        switch.press(online::Press::OfflineOnly(on));
+        let _ = keep.send(library::Change::OfflineOnly(on));
+    });
+    start_account(app, &site, keyboard);
+    let setup = online::Setup {
+        private: Private::find(),
+        songs: songs.clone(),
+        keep_free: env::var("PI_MUSIC_KEEP_FREE")
+            .ok()
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or(storage::NEARLY_FULL),
+        controls: controls.clone(),
+        save: save.clone(),
+    };
+    let weak = app.as_weak();
+    let mut reminder = start_reminder(app, &site);
+    online::start(&site, inbox, setup, move |news| match news {
+        online::Show::Account(view) => {
+            let _ = weak.upgrade_in_event_loop(move |app| show_account(&app, view));
+        }
+        online::Show::Full(full) => reminder(full),
+    });
+    start_desktop(app, desktop, desktop::start);
     let weak = app.as_weak();
     let storage = storage::start(songs.clone(), move |space| {
         let _ = weak.upgrade_in_event_loop(move |app| show_space(&app, space));
@@ -192,10 +252,18 @@ fn start_music(app: &App) {
                 controls.start_with(settings.list, settings.shuffle);
                 volume.start_with(settings.volume);
                 speaker.start_with(settings.sound);
+                if !chosen.load(Ordering::Relaxed) {
+                    let on = settings.offline_only;
+                    controls.offline_only(on);
+                    site.press(online::Press::OfflineOnly(on));
+                    let _ = weak.upgrade_in_event_loop(move |app| app.set_offline_only(on));
+                }
             }
-            News::Songs(songs) => {
+            News::Found(number, songs) => site.found(number, songs),
+            News::Restorable(number, song) => site.restorable(number, song),
+            News::Songs(songs, taps) => {
                 let count = storage::songs(songs.len());
-                controls.songs(songs);
+                controls.songs(songs, taps);
                 let _ = weak.upgrade_in_event_loop(move |app| app.set_songs_count(count.into()));
             }
             News::Size(size) => {
@@ -206,6 +274,7 @@ fn start_music(app: &App) {
                 let _ = flushed.send(());
             }
             News::Saved(saved) => {
+                unsaved.store(!saved, Ordering::Relaxed);
                 let _ = weak.upgrade_in_event_loop(move |app| app.set_unsaved(!saved));
             }
         };
@@ -213,6 +282,127 @@ fn start_music(app: &App) {
             eprintln!("library: {error}");
         }
     });
+}
+
+/// Watches whether the sound system still answers. If it hangs, the device restarts.
+fn start_rescue(
+    app: &App,
+    data: &Path,
+    desktop: Desktop,
+    unsaved: Arc<AtomicBool>,
+) -> rescue::Rescue {
+    let weak = app.as_weak();
+    let tools = rescue::Tools {
+        probe: rescue::probe,
+        save: move || desktop.save_all(),
+        unsaved: move || unsaved.load(Ordering::Relaxed),
+        announce: move |on| {
+            let _ = weak.upgrade_in_event_loop(move |app| app.set_restarting(on));
+        },
+        restart: rescue::restart_device,
+    };
+    let rescue = rescue::start(data, tools);
+    let touched = rescue.clone();
+    app.on_touched(move || touched.touched());
+    let updating = rescue.clone();
+    app.on_update_changed(move |on| updating.updating(on));
+    rescue
+}
+
+/// Connects the pages for the account of the music site. What is typed is held here only until
+/// it is confirmed or given up.
+fn start_account(app: &App, site: &online::Online, keyboard: &Rc<RefCell<Keyboard>>) {
+    let typed = Rc::new(RefCell::new(None::<Login>));
+    let (weak, keys, login) = (app.as_weak(), keyboard.clone(), typed.clone());
+    app.on_email_typed(move || {
+        if let Some(app) = weak.upgrade() {
+            let email = keys.borrow().text(true);
+            app.set_new_email(email.as_str().into());
+            let password = String::new();
+            *login.borrow_mut() = Some(Login { email, password });
+        }
+    });
+    let (keys, login) = (keyboard.clone(), typed.clone());
+    app.on_password_typed(move || {
+        if let Some(login) = login.borrow_mut().as_mut() {
+            login.password = keys.borrow().text(true);
+        }
+    });
+    let (buttons, login) = (site.clone(), typed.clone());
+    app.on_enter_account(move || {
+        if let Some(login) = login.take().filter(|login| !login.password.is_empty()) {
+            buttons.press(online::Press::Enter(login));
+        }
+    });
+    let buttons = site.clone();
+    app.on_try_account(move || buttons.press(online::Press::TryOnce));
+    let buttons = site.clone();
+    app.on_use_original_account(move || buttons.press(online::Press::UseOriginal));
+}
+
+/// Shows the message about a full card again and again, but not too often. Returns what has to
+/// be called with every look at the card.
+fn start_reminder(app: &App, site: &online::Online) -> impl FnMut(bool) + use<> {
+    let reminder = Arc::new(Mutex::new(storage::Reminder::default()));
+    // It is only held for a moment, and never while something can go wrong.
+    let with = |reminder: &Mutex<storage::Reminder>,
+                act: &mut dyn FnMut(&mut storage::Reminder)| {
+        if let Ok(mut reminder) = reminder.lock() {
+            act(&mut reminder);
+        }
+    };
+    let known = reminder.clone();
+    app.on_no_room_read(move || with(&known, &mut |reminder| reminder.read(Instant::now())));
+    let (known, buttons) = (reminder.clone(), site.clone());
+    app.on_look_for_room(move || {
+        with(&known, &mut |reminder| {
+            if reminder.is_due(Instant::now()) {
+                buttons.press(online::Press::LookForRoom);
+            }
+        });
+    });
+    let weak = app.as_weak();
+    move |full| {
+        let mut show = false;
+        with(&reminder, &mut |reminder| {
+            show = reminder.heard(full, Instant::now());
+        });
+        if show || !full {
+            let _ = weak.upgrade_in_event_loop(move |app| app.set_no_room(show));
+        }
+    }
+}
+
+fn show_account(app: &App, view: online::View) {
+    let state = match view.state {
+        _ if view.unsaved => "This can't be saved on the device, so nothing has changed.",
+        State::NoLogin if view.unreadable => {
+            "The account that was entered can't be read any more. Please enter it again."
+        }
+        State::NoLogin => "Without an account, the player plays the songs on this device.",
+        State::OfflineOnly => "It isn't used now, because Offline only is switched on.",
+        State::Trying => "Signing in…",
+        State::Online => "This account works.",
+        State::Away => {
+            "The online music can't be reached at the moment. The player tries again by itself."
+        }
+        State::Refused => {
+            "The email or the password isn't right. So that the account doesn't get locked, the \
+             player doesn't try again by itself. Please enter both again."
+        }
+        State::Lost => {
+            "The player can't tell any more whether this account was refused before. So that it \
+             doesn't get locked, the player only tries it once you allow it."
+        }
+        State::Unclear => {
+            "Signing in doesn't work at the moment. The player tries again later by itself."
+        }
+    };
+    app.set_account_available(view.available);
+    app.set_account_email(view.email.into());
+    app.set_account_has_original(view.has_original);
+    app.set_account_needs_try(view.state == State::Lost);
+    app.set_account_state(state.into());
 }
 
 /// Connects the pages with the liked and the disliked songs.
@@ -364,7 +554,7 @@ fn show_rows<T: Clone + PartialEq + 'static>(
 }
 
 /// Connects the Wi-Fi pages to the part that joins networks.
-fn start_wifi(app: &App) {
+fn start_wifi(app: &App, keyboard: Rc<RefCell<Keyboard>>) {
     app.set_networks(ModelRc::new(VecModel::<WifiNetwork>::default()));
     let weak = app.as_weak();
     let wifi = wifi::start(move |view, end| {
@@ -372,7 +562,6 @@ fn start_wifi(app: &App) {
         let _ = weak.upgrade_in_event_loop(move |app| show_wifi(&app, view, end));
     });
 
-    let keyboard = start_keyboard(app);
     let buttons = wifi.clone();
     app.on_join_network(move |key| {
         let password = keyboard.borrow().password();
@@ -466,10 +655,21 @@ fn start_keyboard(app: &App) -> Rc<RefCell<Keyboard>> {
     });
     let keys = change.clone();
     app.on_show_password(move |readable| keys(&|app, _| app.set_password_readable(readable)));
+    let keys = change.clone();
     app.on_clear_password(move || {
-        change(&|app, keyboard| {
+        keys(&|app, keyboard| {
             *keyboard = Keyboard::default();
             app.set_password_readable(false);
+        });
+    });
+    app.on_begin_typing(move |what| {
+        change(&|app, keyboard| {
+            *keyboard = Keyboard::new(match what {
+                Typing::Wifi => Purpose::WiFi,
+                Typing::Email => Purpose::Email,
+                Typing::Password => Purpose::Password,
+            });
+            app.set_password_readable(what == Typing::Email);
         });
     });
     keyboard
@@ -499,8 +699,52 @@ fn show_keyboard(app: &App, keyboard: &Keyboard) {
     }
 }
 
-/// Prepares what the screen should show. Pictures are decoded here, on the player's thread,
-/// so that the screen never waits for them.
+/// Shows what the player reports. Large pictures and late ones are decoded on a thread of
+/// their own, because they could take longer than the speaker has sound for.
+fn start_screen(app: &App) -> impl FnMut(Event) + Send + 'static {
+    let (sender, pictures) = mpsc::channel::<(PathBuf, Box<[u8]>)>();
+    let weak = app.as_weak();
+    thread::spawn(move || {
+        while let Ok(mut latest) = pictures.recv() {
+            while let Ok(later) = pictures.try_recv() {
+                latest = later;
+            }
+            let (path, data) = latest;
+            let picture = decode_artwork(&data);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                // The next song may have started in the meantime.
+                if app.get_song().as_str() == path.to_string_lossy() {
+                    show_artwork(&app, picture);
+                }
+            });
+        }
+    });
+    let weak = app.as_weak();
+    move |mut event| {
+        let late = match &mut event {
+            Event::Artwork(path, data) => Some((mem::take(path), mem::take(data))),
+            Event::Song { path, artwork, .. } => artwork
+                .take_if(|data| data.len() > LARGE_PICTURE)
+                .map(|data| (path.clone(), data)),
+            _ => None,
+        };
+        if !matches!(event, Event::Artwork(..)) {
+            let _ = weak.upgrade_in_event_loop(show(event));
+        }
+        if let Some(late) = late {
+            // The other end only stops when the whole app does.
+            let _ = sender.send(late);
+        }
+    }
+}
+
+fn show_artwork(app: &App, picture: Option<SharedPixelBuffer<Rgb8Pixel>>) {
+    app.set_has_artwork(picture.is_some());
+    app.set_artwork(picture.map(slint::Image::from_rgb8).unwrap_or_default());
+}
+
+/// Prepares what the screen should show. Small pictures are decoded here, on the player's
+/// thread, so that they show together with their song.
 fn show(event: Event) -> Box<dyn FnOnce(App) + Send> {
     match event {
         Event::Song {
@@ -516,8 +760,7 @@ fn show(event: Event) -> Box<dyn FnOnce(App) + Send> {
                 app.set_song_artist(details.artist.into());
                 app.set_song_album(details.album.into());
                 app.set_liked(liked);
-                app.set_has_artwork(picture.is_some());
-                app.set_artwork(picture.map(slint::Image::from_rgb8).unwrap_or_default());
+                show_artwork(&app, picture);
             })
         }
         Event::Playing(playing) => Box::new(move |app| app.set_playing(playing)),
@@ -532,6 +775,20 @@ fn show(event: Event) -> Box<dyn FnOnce(App) + Send> {
             app.set_notice(text.into());
         }),
         Event::Liked(liked) => Box::new(move |app| app.set_liked(liked)),
+
+        Event::Origin(origin) => Box::new(move |app| {
+            let (online, text) = match origin {
+                Origin::Device => (false, "Playing from this device"),
+                Origin::Site => (true, "Playing online"),
+                Origin::SiteNew => (true, "Downloading a new song"),
+                Origin::SiteSaved => (true, "New song saved on this device"),
+                Origin::SiteEnds => (false, "Playing the rest of this song"),
+            };
+            app.set_online(online);
+            app.set_origin(text.into());
+        }),
+        // `start_screen` has these pictures decoded, and only `rescue` listens to the other.
+        Event::Artwork(..) | Event::Sound(_) => Box::new(|_| {}),
         Event::Disliked => Box::new(|app| app.invoke_offer_undo()),
         Event::List(list) => Box::new(move |app| app.set_liked_list(list == List::Liked)),
         Event::Shuffle(shuffle) => Box::new(move |app| app.set_shuffle(shuffle)),
@@ -815,11 +1072,15 @@ mod tests {
         a_second_finger_never_costs_a_letter(&finger);
         an_open_network_is_joined_from_its_question(&finger);
 
+        an_account_is_entered_and_confirmed(&finger, &keyboard);
+        the_messages_cover_the_player(&finger);
+
         scrolling_the_settings_opens_nothing(&finger);
         the_desktop_takes_a_finger_that_stays_for_three_seconds(&finger);
         a_long_list_reads_only_what_it_shows(&finger);
         a_song_stays_in_its_place_when_it_is_taken_off(&finger);
         scrolling_counts_as_using_a_page(&finger);
+        large_and_late_pictures_do_not_hold_up_the_player(&finger);
         the_lists_and_the_player_agree(&finger);
     }
 
@@ -1049,6 +1310,103 @@ mod tests {
         finger.wait(Duration::from_millis(20));
         finger.tap(708.0, 380.0);
         assert_eq!(*pressed.borrow(), ["join open"]);
+    }
+
+    fn an_account_is_entered_and_confirmed(finger: &Finger, keyboard: &Rc<RefCell<Keyboard>>) {
+        let app = &finger.app;
+        let (site, inbox) = online::prepare();
+        start_account(app, &site, keyboard);
+        app.set_account_available(true);
+        let next = |screen| {
+            finger.tap(CONNECT.0, CONNECT.1);
+            finger.wait(Duration::from_millis(20));
+            assert_eq!(app.get_screen(), screen);
+        };
+        let accept = || {
+            finger.tap(708.0, 380.0);
+            finger.wait(Duration::from_millis(20));
+            assert_eq!(app.get_screen(), Screen::Account);
+        };
+        finger.open(Screen::Account);
+        finger.tap(512.0, 368.0);
+        finger.wait(Duration::from_millis(20));
+        assert_eq!(app.get_screen(), Screen::Email);
+        app.invoke_type_key("ann".into());
+        // Not an address yet.
+        next(Screen::Email);
+        finger.tap(296.0, SPACE.1);
+        app.invoke_type_key("example".into());
+        finger.tap(573.0, SPACE.1);
+        app.invoke_type_key("com".into());
+        // An address is no secret, so it can be read while it is typed.
+        assert_eq!(app.get_password(), "ann@example.com");
+        next(Screen::AccountPassword);
+        assert_eq!(app.get_password(), "");
+        next(Screen::AccountPassword);
+        app.invoke_type_key("s e".into());
+        assert_eq!(app.get_password(), "•••");
+        // Nobody is sent away while typing.
+        finger.wait(Duration::from_secs(5 * 60));
+        next(Screen::NewAccount);
+        assert_eq!(app.get_new_email(), "ann@example.com");
+        assert_eq!(app.get_password(), "");
+        assert_eq!(inbox.pressed(), [""; 0]);
+        accept();
+        assert_eq!(inbox.pressed(), ["enter ann@example.com s e"]);
+
+        app.set_account_has_original(true);
+        app.set_account_needs_try(true);
+        finger.wait(Duration::from_millis(20));
+        finger.tap(512.0, 368.0);
+        assert_eq!(app.get_screen(), Screen::Account);
+        assert_eq!(inbox.pressed(), ["try"]);
+        app.set_account_needs_try(false);
+        finger.wait(Duration::from_millis(20));
+        finger.tap(512.0, 492.0);
+        finger.wait(Duration::from_millis(20));
+        assert_eq!(app.get_screen(), Screen::OriginalAccount);
+        assert_eq!(inbox.pressed(), [""; 0]);
+        accept();
+        assert_eq!(inbox.pressed(), ["original"]);
+    }
+
+    fn the_messages_cover_the_player(finger: &Finger) {
+        let app = &finger.app;
+        let did = Rc::new(RefCell::new(Vec::new()));
+        let log = did.clone();
+        app.on_no_room_read(move || log.borrow_mut().push("read"));
+        let log = did.clone();
+        app.on_touched(move || log.borrow_mut().push("touched"));
+        let log = did.clone();
+        app.on_next(move || log.borrow_mut().push("next"));
+        // Somebody in the settings isn't interrupted.
+        finger.open(Screen::Settings);
+        app.set_no_room(true);
+        finger.tap(512.0, 460.0);
+        assert!(!did.borrow().contains(&"read"));
+        finger.open(Screen::Player);
+        did.borrow_mut().clear();
+        for x in [100.0, 512.0, 900.0] {
+            finger.tap(x, 300.0);
+        }
+        assert!(app.get_no_room());
+        finger.tap(512.0, 460.0);
+        assert!(!app.get_no_room());
+        assert_eq!(
+            did.borrow().iter().filter(|what| **what == "read").count(),
+            1
+        );
+        assert!(!did.borrow().contains(&"next"));
+
+        // A touch is all it takes to put the restart off.
+        app.set_restarting(true);
+        finger.wait(Duration::from_millis(20));
+        did.borrow_mut().clear();
+        finger.tap(300.0, 500.0);
+        finger.wait(Duration::from_millis(20));
+        assert_eq!(*did.borrow(), ["touched"]);
+        app.set_restarting(false);
+        finger.wait(Duration::from_millis(20));
     }
 
     const MOMENT: Duration = Duration::from_millis(300);
@@ -1332,6 +1690,48 @@ mod tests {
         assert_eq!(app.get_listed_songs().row_count(), 0);
     }
 
+    /// A large picture must not take the time that the player needs for the sound.
+    fn large_and_late_pictures_do_not_hold_up_the_player(finger: &Finger) {
+        let app = &finger.app;
+        let pixels = image::RgbImage::from_fn(3000, 3000, |x, y| {
+            image::Rgb([(x * y) as u8, (x ^ y) as u8, (x + y) as u8])
+        });
+        let mut data = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut data, image::ImageFormat::Jpeg)
+            .unwrap();
+        let large: Box<[u8]> = data.into_inner().into();
+        assert!(large.len() > LARGE_PICTURE);
+        let start = Instant::now();
+        assert!(decode_artwork(&large).is_some());
+        let decoding = start.elapsed();
+
+        let mut show_event = start_screen(app);
+        let song = |path: &str, artwork| Event::Song {
+            path: path.into(),
+            details: song::Details::default(),
+            artwork,
+            liked: false,
+        };
+        let start = Instant::now();
+        show_event(song("a", Some(large.clone())));
+        show_event(Event::Artwork("a".into(), large.clone()));
+        assert!(start.elapsed() < decoding / 2);
+        finger.wait_until("picture", |app| app.get_has_artwork());
+        // One that comes when another song plays is left out.
+        show_event(song("b", None));
+        show_event(Event::Playing(false));
+        finger.wait_until("next song", |app| app.get_song() == "b");
+        assert!(!app.get_playing());
+        show_event(Event::Artwork("a".into(), large));
+        thread::sleep(decoding * 3);
+        show_event(Event::Playing(true));
+        finger.wait_until("everything before", |app| app.get_playing());
+        assert!(!app.get_has_artwork());
+        show_event(Event::Artwork("b".into(), testing::JPEG.into()));
+        finger.wait_until("small picture", |app| app.get_has_artwork());
+    }
+
     /// The whole way from the screen to the player and back.
     fn the_lists_and_the_player_agree(finger: &Finger) {
         let app = &finger.app;
@@ -1345,12 +1745,9 @@ mod tests {
             }
         });
         let (save, changes) = mpsc::channel();
-        let weak = app.as_weak();
-        let show_event = move |event| {
-            let _ = weak.upgrade_in_event_loop(show(event));
-        };
+        let show_event = start_screen(app);
         let silent = |_| Err(io::Error::other("no speaker"));
-        let controls = player::start(silent, show_event, save.clone());
+        let controls = player::start(silent, show_event, save.clone(), |_| {});
         start_lists(app, controls.clone());
         let buttons = controls.clone();
         app.on_like(move |song| buttons.like(song.as_str().into()));
@@ -1359,7 +1756,7 @@ mod tests {
         let buttons = controls.clone();
         app.on_next(move || buttons.next());
         finger.open(Screen::Player);
-        controls.songs(songs.to_vec());
+        controls.songs(songs.to_vec(), 0);
         finger.wait_until("song", |app| app.get_song_title() != "");
         assert_eq!(app.get_liked_count(), "None");
 

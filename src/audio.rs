@@ -166,6 +166,8 @@ mod pulse {
 
         fn set_paused(&mut self, paused: bool) -> io::Result<()> {
             self.paused = paused;
+            // Nobody asked during the pause, so that time doesn't count.
+            self.progress.1 = Instant::now();
             if paused {
                 wait(self.stream.cork())
             } else {

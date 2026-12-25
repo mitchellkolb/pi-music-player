@@ -88,6 +88,9 @@ component Keyboard inherits Rectangle {
     in property <KeyboardLayer> layer;
     in property <KeyboardShift> shift;
     in property <bool> possible;
+    in property <string> action;
+    /// There is no space in an email address, but there are two others.
+    in property <bool> email;
     callback type(string);
     callback press(SpecialKey);
     callback connect();
@@ -186,7 +189,15 @@ component Keyboard inherits Rectangle {
         }
     }
 
-    Key {
+    for key[n] in root.email ? ["@", "."] : []: Key {
+        x: 161px + n * 277px;
+        y: 300px;
+        width: 271px;
+        label: key;
+        act => { root.type(key); }
+    }
+
+    if !root.email: Key {
         x: 161px;
         y: 300px;
         width: 549px;
@@ -202,7 +213,7 @@ component Keyboard inherits Rectangle {
         height: 92px;
         main: true;
         enabled: root.possible;
-        label: "Connect";
+        label: root.action;
         font-size: 32px;
         pressed => { Fingers.clear(); }
         clicked => { root.connect(); }
@@ -210,7 +221,12 @@ component Keyboard inherits Rectangle {
 }
 
 export component PasswordPage inherits Page {
-    in property <string> name;
+    /// What is wanted.
+    in property <string> prompt;
+    in property <string> action: "Connect";
+    in property <bool> email;
+    /// Shown while connecting.
+    in property <string> waiting;
     /// What was typed, or a dot for each character.
     in property <string> shown;
     in property <bool> readable;
@@ -230,7 +246,6 @@ export component PasswordPage inherits Page {
     callback connect();
     callback cancel();
 
-    title: "Wi-Fi password";
     init => { Fingers.clear(); }
 
     // Everything under the title that isn't a button.
@@ -248,7 +263,7 @@ export component PasswordPage inherits Page {
     Rectangle {
         x: 10px;
         y: 80px;
-        width: 834px;
+        width: root.email ? 1004px : 834px;
         height: 64px;
         border-radius: 10px;
         border-width: 2px;
@@ -278,7 +293,7 @@ export component PasswordPage inherits Page {
         }
     }
 
-    Button {
+    if !root.email: Button {
         x: 854px;
         y: 80px;
         width: 160px;
@@ -298,7 +313,7 @@ export component PasswordPage inherits Page {
         text: root.connecting ? ""
             : root.message != "" ? root.message
             : root.hint != "" ? root.hint
-            : "Password for " + root.name;
+            : root.prompt;
         color: root.message != "" ? Theme.text : Theme.quiet;
         font-size: 24px;
     }
@@ -313,6 +328,8 @@ export component PasswordPage inherits Page {
         layer: root.layer;
         shift: root.shift;
         possible: root.possible;
+        action: root.action;
+        email: root.email;
         type(key) => { root.type(key); }
         press(key) => { root.press(key); }
         connect => { root.connect(); }
@@ -323,7 +340,7 @@ export component PasswordPage inherits Page {
         width: 900px;
         horizontal-alignment: center;
         overflow: elide;
-        text: "Connecting to " + root.name + "…";
+        text: root.waiting;
         color: Theme.text;
         font-size: 34px;
         font-weight: 600;

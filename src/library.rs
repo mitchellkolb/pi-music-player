@@ -10,13 +10,15 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     thread,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
 use crate::{
     chooser::Saved,
+    favorites::Favorite,
+    marks::{self, Synced, Wanted},
     playlist::{Entry, List, Tap},
     song::{self, Details},
     volume::{Kind, Levels},
@@ -74,6 +76,23 @@ pub enum Change {
     Speaker(String),
     /// Whether Bluetooth is switched on.
     Bluetooth(bool),
+    /// Whether the music site isn't to be used.
+    OfflineOnly(bool),
+    /// Which file a song of the music site is.
+    SiteSong(String, PathBuf),
+    /// The site has accepted this tap.
+    Told(Wanted, Tap),
+    /// A song that this app has just put into the folder.
+    NewSong(Wanted, String, PathBuf),
+    /// Whose likes and dislikes these are from now on. Those of somebody else are forgotten.
+    Account(String),
+    /// Not to remember, but asked in the same order: which songs of the music site are here.
+    /// The answer has the same number.
+    Find(u64, Vec<Wanted>),
+    /// The likes and dislikes that the site has.
+    Sync(Vec<Favorite>),
+    /// A question as well: is there a dislike that the site should take back? Not one of these.
+    Restorable(u64, Vec<String>),
     /// Nothing new, only a request to try again now what couldn't be saved so far.
     Flush,
 }
@@ -84,6 +103,7 @@ pub struct Settings {
     pub shuffle: bool,
     pub volume: Levels,
     pub sound: Saved,
+    pub offline_only: bool,
 }
 
 /// What a look at the music folder found.
@@ -223,12 +243,7 @@ impl Library {
                     title: details.title,
                     artist: details.artist,
                     turn: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                    tap: match choice.as_deref() {
-                        Some("liked") => Some(Tap::Liked),
-                        Some("disliked") => Some(Tap::Disliked),
-                        Some("neither") => Some(Tap::Neither),
-                        _ => None,
-                    },
+                    tap: choice.as_deref().and_then(Tap::from_name),
                 })
             })?
             .collect()
@@ -281,6 +296,7 @@ impl Library {
                 bluetooth: get("bluetooth").map(|value| value != "off"),
                 unreadable: unreadable.get(),
             },
+            offline_only: get("offline only").as_deref() == Some("on"),
         }
     }
 
@@ -302,7 +318,32 @@ impl Library {
                     save_tap(&all, path, *tap)?;
                     continue;
                 }
-                Change::Flush => continue,
+                Change::SiteSong(id, path) => {
+                    marks::know(&all, id, &name_of(path))?;
+                    continue;
+                }
+                Change::Told(song, tap) => {
+                    marks::told(&all, song, *tap, now())?;
+                    continue;
+                }
+                Change::NewSong(song, album, path) => {
+                    add_song(&all, song, album, path)?;
+                    continue;
+                }
+                Change::Account(owner) => {
+                    let sql = "SELECT value FROM settings WHERE name = 'account'";
+                    let old: Option<String> =
+                        all.query_row(sql, [], |row| row.get(0)).optional()?;
+                    if old.is_some_and(|old| old != *owner) {
+                        println!("library: another account, so its likes start afresh");
+                        marks::forget(&all)?;
+                    }
+                    ("account", owner.clone())
+                }
+                Change::Flush | Change::Find(..) | Change::Sync(_) | Change::Restorable(..) => {
+                    continue;
+                }
+                Change::OfflineOnly(on) => ("offline only", if *on { "on" } else { "off" }.into()),
                 Change::List(List::All) => ("list", "all".into()),
                 Change::List(List::Liked) => ("list", "liked".into()),
                 Change::Shuffle(on) => ("shuffle", if *on { "on" } else { "off" }.into()),
@@ -329,43 +370,93 @@ impl Library {
             .prepare("SELECT file FROM songs WHERE title IS NULL AND NOT missing LIMIT ?")?
             .query_map([BATCH as i64], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
-        let details: Vec<Details> = names
+        let details: Vec<(Details, Option<String>)> = names
             .iter()
             .map(|name| {
                 let path = self.folder.join(name);
                 song::details(&path).unwrap_or_else(|error| {
                     println!("library: {name} can't be read: {error}");
-                    song::details_from_name(&path)
+                    (song::details_from_name(&path), None)
                 })
             })
             .collect();
         let change = self.database.transaction()?;
-        for (name, details) in names.iter().zip(details) {
+        for (name, (details, id)) in names.iter().zip(details) {
             change.execute(
                 "UPDATE songs SET title = ?, artist = ?, album = ? WHERE file = ?",
                 params![details.title, details.artist, details.album, name],
             )?;
+            if let Some(id) = id {
+                marks::know_from_file(&change, &id, name)?;
+            }
         }
         change.commit()?;
         Ok(names.len())
     }
+
+    /// Finds songs of the music site on this device.
+    pub fn find(&self, songs: &[Wanted]) -> rusqlite::Result<Vec<marks::Found>> {
+        let mut found = marks::find(&self.database, songs)?;
+        for song in &mut found {
+            song.path = self.folder.join(&song.path);
+        }
+        Ok(found)
+    }
+
+    /// A song that the music site should no longer have as disliked.
+    pub fn restorable(&self, except: &[String]) -> rusqlite::Result<Option<Wanted>> {
+        marks::restorable(&self.database, except)
+    }
+
+    /// Takes over the likes and dislikes of the music site.
+    pub fn sync(&mut self, favorites: Vec<Favorite>) -> rusqlite::Result<Synced> {
+        let all = self.database.transaction()?;
+        let result = marks::sync(&all, favorites, now())?;
+        all.commit()?;
+        Ok(result)
+    }
+}
+
+/// In seconds, for comparing with other times from here.
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs() as i64)
+}
+
+fn name_of(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// Adds a new file with all that is known about it, so that it doesn't have to be read again.
+fn add_song(
+    database: &Connection,
+    song: &Wanted,
+    album: &str,
+    path: &Path,
+) -> rusqlite::Result<()> {
+    let name = name_of(path);
+    // Gone again already. The next look into the folder would only say the same.
+    let Ok((size, modified)) = fs::metadata(path).and_then(|about| about_file(&about)) else {
+        return Ok(());
+    };
+    database.execute(
+        "INSERT OR REPLACE INTO songs (file, size, modified, title, artist, album)
+         VALUES (?, ?, ?, ?, ?, ?)",
+        params![name, size, modified, song.title, song.artist, album],
+    )?;
+    marks::welcome(database, song, &name)
 }
 
 fn save_tap(database: &Connection, path: &Path, tap: Option<Tap>) -> rusqlite::Result<()> {
-    let file = path.file_name().unwrap_or_default().to_string_lossy();
-    let choice = match tap {
-        None => {
-            database.execute("DELETE FROM taps WHERE file = ?", [file])?;
-            return Ok(());
-        }
-        Some(Tap::Liked) => "liked",
-        Some(Tap::Disliked) => "disliked",
-        Some(Tap::Neither) => "neither",
+    let file = name_of(path);
+    match tap {
+        None => database.execute("DELETE FROM taps WHERE file = ?", [file])?,
+        Some(tap) => database.execute(
+            "INSERT OR REPLACE INTO taps (file, choice) VALUES (?, ?)",
+            [&file, tap.name()],
+        )?,
     };
-    database.execute(
-        "INSERT OR REPLACE INTO taps (file, choice) VALUES (?, ?)",
-        params![file, choice],
-    )?;
     Ok(())
 }
 
@@ -415,7 +506,10 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     })?;
     let upgrade = database.transaction()?;
     let had_choices = upgrade.table_exists(None, "taps")?;
-    upgrade.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {SONGS} {CHOICES}"))?;
+    upgrade.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {SONGS} {CHOICES} {}",
+        marks::TABLES
+    ))?;
     let damaged = beside(path, ".damaged");
     if !had_choices && damaged.exists() {
         // After a rollback, an old version that knew nothing of choices may have replaced the
@@ -446,10 +540,14 @@ fn can_read_settings(file: &Connection) -> bool {
     file.query_row(sql, [], |_| Ok(())).is_ok()
 }
 
-/// Copies likes, dislikes and settings, as far as they can be read. An error means that they
+/// Copies likes, dislikes, settings and the ids of songs, as far as they can be read. An error means that they
 /// can't be written.
 fn copy_choices(from: &Connection, to: &Connection) -> rusqlite::Result<()> {
-    for (table, name, value) in [("settings", "name", "value"), ("taps", "file", "choice")] {
+    for (table, name, value) in [
+        ("settings", "name", "value"),
+        ("taps", "file", "choice"),
+        ("site_songs", "id", "file"),
+    ] {
         // Reading in order stops at the first damaged page.
         let sql = format!("SELECT {name}, rowid, {value} FROM {table} NOT INDEXED");
         let mut rows: HashMap<String, (i64, String)> = readable(from, &sql, |row| {
@@ -565,14 +663,17 @@ fn list_songs(folder: &Path) -> io::Result<HashMap<String, (i64, i64)>> {
         }
         let about = fs::metadata(entry.path())?;
         if about.is_file() {
-            let modified = about
-                .modified()?
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |time| time.as_secs() as i64);
-            files.insert(name, (about.len() as i64, modified));
+            files.insert(name, about_file(&about)?);
         }
     }
     Ok(files)
+}
+
+/// The size and the modification time.
+fn about_file(about: &fs::Metadata) -> io::Result<(i64, i64)> {
+    let modified = about.modified()?.duration_since(UNIX_EPOCH);
+    let modified = modified.map_or(0, |time| time.as_secs() as i64);
+    Ok((about.len() as i64, modified))
 }
 
 #[cfg(test)]
@@ -815,6 +916,12 @@ mod tests {
                 bluetooth: Some(0.4),
             },
             sound: Saved::default(),
+            offline_only: false,
+        };
+        let song = Wanted {
+            id: "7".into(),
+            title: "Somewhere".into(),
+            artist: "Else".into(),
         };
         let mut library = open(&folder);
         library.refresh().unwrap();
@@ -825,6 +932,10 @@ mod tests {
                 Change::Output(Kind::Wired),
                 Change::Speaker("AA:BB".into()),
                 Change::Bluetooth(false),
+                Change::OfflineOnly(true),
+                Change::Account("ann".into()),
+                Change::SiteSong("7".into(), "a.mp3".into()),
+                Change::Told(song.clone(), Tap::Liked),
             ])
             .unwrap();
         drop(library);
@@ -859,9 +970,20 @@ mod tests {
                 bluetooth: Some(false),
                 unreadable: false,
             },
+            offline_only: true,
         };
         assert_eq!(library.settings(), new);
         assert_eq!(taps(&library), [Some(Tap::Disliked)]);
+        // The site still has the like, so the dislike is news for it.
+        let found = library.find(&[song]).unwrap();
+        let expected = marks::Found {
+            path: folder.path().join("a.mp3"),
+            on_device: true,
+            tap: Some(Tap::Disliked),
+            own: true,
+            unknown: false,
+        };
+        assert_eq!(found, [expected]);
         assert_eq!(rows(&library), [row("a.mp3", "One", "Ann", "")]);
     }
 

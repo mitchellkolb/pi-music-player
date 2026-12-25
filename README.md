@@ -10,8 +10,9 @@ it goes by artist and title.
 ## Songs
 
 Put the songs in `/var/lib/pi-music/songs` on the Pi, or make that a link to the folder that
-holds them. The player reads them into `/var/lib/pi-music/library.db` and never changes or
-deletes a song. New songs are found the next time the player starts.
+holds them. The player reads them into `/var/lib/pi-music/library.db` and never changes or deletes
+a song. It only adds new ones, and only with [online music](#online-music). New songs are found the
+next time the player starts.
 
 Likes, dislikes and settings are only in that database, so back it up if they matter. A
 damaged one is set aside as `library.db.damaged` and replaced, with every choice that can still
@@ -37,6 +38,111 @@ just pressed Connect; the player then searches for the speaker to pair it again.
 The volume slider sets the system's volume of the output in use, up to 100% for Bluetooth and 85%
 for anything else, because more can distort. Wired and Bluetooth outputs each keep their own
 level.
+
+If the sound system itself gives no answer for 5 minutes while music should play, only a restart
+helps: the sound chip of the Pi can hang like that. The player says so on the screen, saves
+everything and restarts the Pi. It does that once, and not again before the music has been heard
+and 6 hours have been played. A speaker that is missing or switched off never leads to a restart.
+
+## Online music
+
+The player can also play the songs of a music site that somebody has an account for. It needs two
+private files on the Pi, in `~/.config/pi-music-player/` (folder mode 700, files mode 600). Without
+them it plays the songs on the device, as always.
+
+- `online.env` has the login: `SITE_USER=…` and `SITE_PASSWORD=…`, one per line. Settings → Account
+  can replace it with another one, which is kept beside it in `account.json`.
+- `site.json` is the site description below. The player reads it when it starts.
+
+While the connection works, the next song comes from the site, in the order of the site. It is
+loaded ahead, so short dropouts aren't heard. When the connection fails, the songs on the device go
+on, and the site is used again once it has worked for a while. Like and Dislike also reach the site,
+and so does taking a song off the disliked ones. Its own lists of likes and dislikes are brought
+down about once a day. If one of them is suddenly much shorter, it only counts once it has come on
+three days. **Liked songs** always plays from the device, and **Offline only** in Settings leaves
+the site alone.
+
+A new song that somebody listens to for 30 seconds is saved in the songs folder with its details
+and artwork, unless less than 5 GB would stay free. Existing files are never changed.
+
+A login that the site refuses is never tried again by itself, because that could lock the account.
+`signin.json` remembers this. If it is damaged, Settings → Account asks before the login is tried.
+
+### The site description
+
+Nothing about a site is in this app. This example shows every field; all but `fresh` and `restore`
+are needed, and others aren't allowed.
+
+```json
+{
+  "version": 1,
+  "site": "https://player.example.com/",
+  "fresh": "now",
+  "signed_out": "door.php",
+  "sign_in": {
+    "page": "door.php",
+    "send_to": "door.php",
+    "form": { "who": "{email}", "secret": "{password}", "enter": "1" },
+    "welcome": "stage.php",
+    "refused": "id=\"enter-button\""
+  },
+  "requests": {
+    "songs": "do/songs.php?count=20",
+    "audio": "do/sound.php?name={file}",
+    "started": "do/started.php?number={id}",
+    "like": "do/like.php?number={id}&title={title}&artist={artist}&album={album}&on=1",
+    "unlike": "do/like.php?number={id}&title={title}&artist={artist}&album={album}&on=0",
+    "dislike": "do/dislike.php?number={id}",
+    "alive": "do/alive.php"
+  },
+  "worked": "good",
+  "song": {
+    "id": "number",
+    "file": "name",
+    "title": "title",
+    "artist": "artist",
+    "album": "album",
+    "milliseconds": "length",
+    "liked": "heart",
+    "artwork": "picture"
+  },
+  "favorites": {
+    "page": "stage.php",
+    "field": "ticket",
+    "send_to": "https://www.example.com/lists.php",
+    "form": { "ticket": "{field}" },
+    "restore": { "ticket": "{field}", "number": "{id}", "what": "back" },
+    "parts": {
+      "liked": "Your best songs",
+      "disliked": "Your worst songs",
+      "others": ["Your best artists"],
+      "nothing": "Nothing here",
+      "id_after": ["takeoff(", "takeback("],
+      "between": " by ",
+      "end": "</html>"
+    }
+  }
+}
+```
+
+- `site` has to use HTTPS and end with `/`. Everything else is relative to it, except that
+  `favorites.send_to` may be a complete address on another host. The login only goes to
+  `sign_in.send_to`, and the session only to `site` and, if the site allows it, that other host.
+- `sign_in`: `page` is fetched for its cookie, then `form` is sent. The site redirects to `welcome`
+  if it accepts the login. If a page with the text `refused` comes instead, it doesn't. Requests
+  that are redirected to `signed_out`, or answered with 401, mean that the session has ended.
+- `requests` are plain GET requests. `{id}`, `{title}`, `{artist}` and `{album}` are filled in and
+  encoded; `{file}` is filled in as the site sent it. `fresh` names a parameter that gets the time,
+  against caches.
+- `songs` answers with a JSON list, and `song` says what its fields are called. The others answer
+  with a JSON object whose field `worked` is true, except `audio`, which leads to an MP3 file.
+- `favorites`: `page` has a hidden field called `field`, which is sent on in `form`. The answer is an
+  HTML page with one song per line, "Title`between`Artist". The texts in `parts` are its headings,
+  what stands in a part without songs, what comes right before a song's id in a link (one text or
+  several), and what is at the end of a complete page. If any of it is missing, nothing is changed.
+  Curly quotes count as straight ones.
+- `favorites.restore` is the form that takes back a dislike, sent to the same place. Without it, a
+  song that is taken off the disliked ones here stays disliked on the site.
 
 ## Wi-Fi and clock
 
@@ -69,6 +175,10 @@ Without it, the player says that the desktop can't be opened and plays on.
 - `PI_MUSIC_WIFI=wlan1` on the Pi chooses another Wi-Fi adapter, for tests with virtual ones.
 - `PI_MUSIC_DESKTOP=other.service` on the Pi makes Exit to desktop ask for another service, to see
   what happens when the system refuses.
+- `PI_MUSIC_PRIVATE=/path` points to another folder for the private files of online music, and
+  `PI_MUSIC_KEEP_FREE` says how many bytes stay free.
+- `PI_MUSIC_SOUND_PATIENCE=60` makes a silent sound system count as hung after that many seconds, and
+  `PI_MUSIC_PRETEND_RESTART=1` only pretends to restart the Pi.
 - `cargo test` runs the tests.
 - `scripts/deploy-pi.sh` builds the working copy and installs it on a Pi you can reach over SSH.
   Run `scripts/sync-pi-libs.sh` once first, and `rustup component add llvm-tools`.
@@ -76,8 +186,8 @@ Without it, the player says that the desktop can't be opened and plays on.
 ## Release an update
 
 1. Change `version` in `Cargo.toml`, run `cargo build`, and commit.
-2. Tag that commit with the same version, for example `git tag v0.7.0`.
-3. Push both: `git push origin main v0.7.0`.
+2. Tag that commit with the same version, for example `git tag v0.8.0`.
+3. Push both: `git push origin main v0.8.0`.
 
 GitHub Actions tests, builds and publishes it. Players then get it from their Update button.
 

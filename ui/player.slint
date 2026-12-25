@@ -183,6 +183,9 @@ export component PlayerScreen inherits Rectangle {
     in property <string> song-album;
     in property <image> artwork;
     in property <bool> has-artwork;
+    in property <bool> online;
+    /// Where the song comes from, in words.
+    in property <string> origin;
     in property <bool> playing;
     in property <string> notice;
     in property <bool> liked;
@@ -226,7 +229,7 @@ export component PlayerScreen inherits Rectangle {
         }
 
         Text {
-            text: "Offline";
+            text: root.online ? "Online" : "Offline";
             color: Theme.quiet;
             font-size: 24px;
         }
@@ -296,7 +299,7 @@ export component PlayerScreen inherits Rectangle {
         text: root.unsaved ? "Your choice can't be saved yet"
             : root.undo-offered ? "That song won't play again"
             : root.speaker-missing ? "Speaker not connected"
-            : root.song-title == "" ? "" : "Playing from this device";
+            : root.song-title == "" ? "" : root.origin;
         color: root.unsaved || root.undo-offered || root.speaker-missing ? Theme.text : Theme.quiet;
         font-size: 20px;
     }

@@ -10,6 +10,7 @@ use std::{
 
 use crate::{
     library::{Change, Library, Settings},
+    marks::{Found, Synced, Wanted},
     playlist::Entry,
 };
 
@@ -19,7 +20,12 @@ const LONGEST_RETRY: Duration = Duration::from_secs(4 * 60);
 
 pub enum News {
     Settings(Settings),
-    Songs(Vec<Entry>),
+    /// With the number of taps that are taken into account.
+    Songs(Vec<Entry>, u64),
+    /// With the number of the question, and in its order. Empty if nobody can tell.
+    Found(u64, Vec<Found>),
+    /// The answer to `Change::Restorable`, with its number.
+    Restorable(u64, Option<Wanted>),
     /// How much room they take, in bytes.
     Size(u64),
     /// Whether everything that was chosen is on the disk.
@@ -37,7 +43,7 @@ pub fn run(
 ) -> rusqlite::Result<()> {
     let mut library = Library::open(folder, file)?;
     report(News::Settings(library.settings()));
-    let mut found = find_songs(&mut library, &mut report);
+    let mut found = find_songs(&mut library, 0, &mut report);
     // The music is already playing. Reading every file takes a while the first time.
     let mut reading = found.then(|| (Instant::now(), 0));
     let mut unsaved = Vec::new();
@@ -45,6 +51,10 @@ pub fn run(
     let mut retry_at = None;
     // Somebody waits for the next attempt.
     let mut flush = false;
+    // Questions wait until all songs have their names and every earlier change is saved.
+    let mut questions = Vec::new();
+    // How many taps are saved.
+    let mut taps = 0;
     loop {
         let trouble = !library.on_disk() || !unsaved.is_empty();
         if trouble || !found {
@@ -52,6 +62,25 @@ pub fn run(
         } else {
             retry = RETRY;
             retry_at = None;
+        }
+        // A device without any songs can answer as well.
+        if reading.is_none() {
+            let mut waiting = Vec::new();
+            for question in mem::take(&mut questions) {
+                // A disk that doesn't work may never save the changes. For a list of songs, only
+                // the account matters, because the player itself knows the latest taps.
+                let owner = |change: &Change| matches!(change, Change::Account(_));
+                let ready = match question {
+                    Change::Find(..) => !unsaved.iter().any(owner),
+                    _ => unsaved.is_empty(),
+                };
+                if ready {
+                    answer(&mut library, question, taps, &mut report);
+                } else {
+                    waiting.push(question);
+                }
+            }
+            questions = waiting;
         }
         let wait = match (&reading, retry_at) {
             (Some(_), _) => Duration::ZERO,
@@ -64,10 +93,20 @@ pub fn run(
                 flush = true;
             }
             Ok(Change::Flush) => report(News::Flushed),
+            Ok(question @ (Change::Find(..) | Change::Sync(_) | Change::Restorable(..))) => {
+                // Only the latest one of a kind matters.
+                let kind = mem::discriminant(&question);
+                questions.retain(|other| mem::discriminant(other) != kind);
+                questions.push(question);
+            }
             Ok(change) => {
+                if matches!(change, Change::Account(_)) {
+                    // They were about the account before.
+                    questions.clear();
+                }
                 // Earlier ones that failed come first, so that the newest always wins.
                 unsaved.push(change);
-                save(&mut library, &mut unsaved, &mut report);
+                save(&mut library, &mut unsaved, &mut taps, &mut report);
                 // There may be no other attempt that could answer.
                 if unsaved.is_empty() && mem::take(&mut flush) {
                     report(News::Flushed);
@@ -94,13 +133,13 @@ pub fn run(
                         look = true;
                     }
                     if !unsaved.is_empty() {
-                        save(&mut library, &mut unsaved, &mut report);
+                        save(&mut library, &mut unsaved, &mut taps, &mut report);
                     }
                     if mem::take(&mut flush) {
                         report(News::Flushed);
                     }
                     if look {
-                        found = find_songs(&mut library, &mut report) || found;
+                        found = find_songs(&mut library, taps, &mut report) || found;
                         reading = found.then(|| (Instant::now(), 0));
                     }
                     if !was_on_disk {
@@ -114,7 +153,7 @@ pub fn run(
                                 let seconds = started.elapsed().as_secs();
                                 println!("library: details of {total} songs read in {seconds} s");
                                 // Now they can be put in order.
-                                report_songs(&library, &mut report);
+                                report_songs(&library, taps, &mut report);
                             }
                             None
                         }
@@ -130,7 +169,51 @@ pub fn run(
     }
 }
 
-fn save(library: &mut Library, unsaved: &mut Vec<Change>, report: &mut impl FnMut(News)) {
+fn answer(library: &mut Library, question: Change, taps: u64, report: &mut impl FnMut(News)) {
+    match question {
+        Change::Find(number, songs) => {
+            let found = library.find(&songs).unwrap_or_else(|error| {
+                eprintln!("library: {error}");
+                Vec::new()
+            });
+            report(News::Found(number, found));
+        }
+        Change::Restorable(number, except) => {
+            let song = library.restorable(&except).unwrap_or_else(|error| {
+                eprintln!("library: {error}");
+                None
+            });
+            report(News::Restorable(number, song));
+        }
+        Change::Sync(favorites) => match library.sync(favorites) {
+            Ok(Synced::Done {
+                changed,
+                unclear,
+                elsewhere,
+            }) => {
+                println!(
+                    "library: {changed} likes and dislikes taken over, {unclear} unclear, \
+                     {elsewhere} not on this device"
+                );
+                if changed > 0 {
+                    report_songs(library, taps, report);
+                }
+            }
+            Ok(Synced::Unlikely) => {
+                println!("library: far fewer likes or dislikes than before, so nothing is changed");
+            }
+            Err(error) => eprintln!("library: {error}"),
+        },
+        _ => {}
+    }
+}
+
+fn save(
+    library: &mut Library,
+    unsaved: &mut Vec<Change>,
+    taps: &mut u64,
+    report: &mut impl FnMut(News),
+) {
     let saved = match library.save(unsaved) {
         // What is in memory still counts as not saved.
         Ok(()) => library.on_disk(),
@@ -139,37 +222,44 @@ fn save(library: &mut Library, unsaved: &mut Vec<Change>, report: &mut impl FnMu
             false
         }
     };
+    let mut more_to_show = false;
     if saved {
-        unsaved.clear();
+        for change in unsaved.drain(..) {
+            *taps += u64::from(matches!(change, Change::Tap(..)));
+            more_to_show |= matches!(change, Change::Account(_) | Change::NewSong(..));
+        }
     }
     report(News::Saved(unsaved.is_empty()));
+    if more_to_show {
+        report_songs(library, *taps, report);
+    }
 }
 
 /// Looks into the music folder. Returns whether there is anything to play.
-fn find_songs(library: &mut Library, report: &mut impl FnMut(News)) -> bool {
+fn find_songs(library: &mut Library, taps: u64, report: &mut impl FnMut(News)) -> bool {
     match library.refresh() {
         Ok(found) => {
             println!(
                 "library: {} songs, {} new or changed",
                 found.songs, found.new_or_changed
             );
-            report_songs(library, report)
+            report_songs(library, taps, report)
         }
         Err(error) => {
             eprintln!("library: the music folder can't be read: {error}");
-            report(News::Songs(Vec::new()));
+            report(News::Songs(Vec::new(), taps));
             false
         }
     }
 }
 
-fn report_songs(library: &Library, report: &mut impl FnMut(News)) -> bool {
+fn report_songs(library: &Library, taps: u64, report: &mut impl FnMut(News)) -> bool {
     let songs = library.songs().unwrap_or_else(|error| {
         eprintln!("library: {error}");
         Vec::new()
     });
     let found = !songs.is_empty();
-    report(News::Songs(songs));
+    report(News::Songs(songs, taps));
     match library.size() {
         Ok(size) => report(News::Size(size)),
         Err(error) => eprintln!("library: {error}"),
@@ -193,6 +283,7 @@ mod tests {
     use super::*;
     use crate::{
         chooser::Saved,
+        favorites::Favorite,
         playlist::{List, Tap},
         testing::{Folder, Mp3},
         volume::{Kind, Levels},
@@ -213,7 +304,9 @@ mod tests {
     }
 
     fn wait_for<T>(news: &Receiver<News>, wanted: impl Fn(News) -> Option<T>) -> T {
+        let start = Instant::now();
         loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "it never comes");
             let news = news.recv_timeout(Duration::from_secs(30)).unwrap();
             if let Some(found) = wanted(news) {
                 return found;
@@ -223,7 +316,7 @@ mod tests {
 
     fn songs(news: News) -> Option<Vec<Entry>> {
         match news {
-            News::Songs(songs) if !songs.is_empty() => Some(songs),
+            News::Songs(songs, _) if !songs.is_empty() => Some(songs),
             _ => None,
         }
     }
@@ -298,11 +391,97 @@ mod tests {
                 bluetooth: Some(false),
                 unreadable: false,
             },
+            offline_only: false,
         };
         assert_eq!(settings, expected);
         let songs = wait_for(&news, songs);
         assert_eq!(songs.len(), 3);
         assert!(songs.iter().all(|song| song.tap == Some(Tap::Disliked)));
+    }
+
+    fn favorites(count: usize) -> Change {
+        let songs = (0..count).map(|n| Favorite {
+            id: Some(n.to_string()),
+            title: format!("S{n}"),
+            artist: "X".into(),
+            tap: Tap::Liked,
+        });
+        Change::Sync(songs.collect())
+    }
+
+    fn find(number: u64) -> Change {
+        let song = Wanted {
+            id: "0".into(),
+            title: "S0".into(),
+            artist: "X".into(),
+        };
+        Change::Find(number, vec![song])
+    }
+
+    fn found(news: News) -> Option<(u64, Vec<Found>)> {
+        match news {
+            News::Found(number, found) => Some((number, found)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn what_was_asked_before_an_account_change_is_forgotten() {
+        let folder = Folder::new("keeper-account");
+        for n in 0..60 {
+            let song = Mp3::new().tags(&format!("S{n}"), "X", "").build();
+            folder.write(&format!("S{n}.mp3"), &song);
+        }
+        let (save, changes) = mpsc::channel();
+        // All of this waits until the details of the songs are read.
+        for change in [
+            Change::Account("ann".into()),
+            favorites(40),
+            find(1),
+            Change::Account("bob".into()),
+            find(2),
+        ] {
+            save.send(change).unwrap();
+        }
+        let (report, news) = mpsc::channel();
+        let path = folder.path().to_owned();
+        thread::spawn(move || {
+            let file = path.join("library.db");
+            run(path, file, &changes, |news| {
+                let _ = report.send(news);
+            })
+        });
+        let (number, found) = wait_for(&news, found);
+        assert_eq!(number, 2);
+        assert_eq!((found[0].on_device, found[0].tap), (true, None));
+        let taps = Connection::open(folder.path().join("library.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM taps", [], |row| row.get::<_, i64>(0));
+        assert_eq!(taps, Ok(0));
+    }
+
+    #[test]
+    fn a_question_about_songs_always_gets_an_answer() {
+        // Without any songs.
+        let folder = Folder::new("keeper-questions");
+        let (save, news) = start(folder.path());
+        save.send(find(1)).unwrap();
+        let (number, answer) = wait_for(&news, found);
+        assert_eq!((number, answer.len()), (1, 1));
+        assert!(!answer[0].on_device);
+
+        // While nothing can be saved.
+        let other = Connection::open(folder.path().join("library.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        save.send(Change::Shuffle(true)).unwrap();
+        save.send(find(2)).unwrap();
+        assert_eq!(wait_for(&news, found).0, 2);
+        other.execute_batch("ROLLBACK").unwrap();
+
+        // With a table that can't be read.
+        other.execute_batch("DROP TABLE site_marks").unwrap();
+        save.send(find(3)).unwrap();
+        assert_eq!(wait_for(&news, found), (3, Vec::new()));
     }
 
     #[test]

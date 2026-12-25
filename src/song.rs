@@ -1,14 +1,19 @@
 //! Reads one MP3 file: its details, its artwork and its sound.
 
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io, path::Path, sync::Arc};
 
 use symphonia::core::{
     codecs::audio::{AudioDecoder, AudioDecoderOptions},
     errors::Error,
     formats::{FormatReader, TrackType, probe::Hint},
-    io::MediaSourceStream,
-    meta::{MetadataRevision, StandardTag, StandardVisualKey},
+    io::{MediaSource, MediaSourceStream},
+    meta::{MetadataRevision, RawValue, StandardTag, StandardVisualKey},
 };
+
+use crate::stream::{self, Progress, Stream};
+
+/// Names the frame in which this app keeps the id that a song has on the music site.
+pub const ID_OWNER: &str = "pi-music-player";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Details {
@@ -21,7 +26,11 @@ pub struct Song {
     pub details: Details,
     /// The cover as stored in the file, usually a JPEG.
     pub artwork: Option<Box<[u8]>>,
+    /// Its id on the music site, if this app has saved it.
+    pub id: Option<String>,
     pub rate: u32,
+    /// Pieces that couldn't be decoded so far.
+    pub damaged: usize,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track: u32,
@@ -30,7 +39,19 @@ pub struct Song {
 
 impl Song {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
+        let mut song = Self::read_from(Box::new(File::open(path)?))?;
+        fill_from_name(&mut song.details, path);
+        Ok(song)
+    }
+
+    /// Opens a song that may still be arriving.
+    pub fn from_stream(stream: &Arc<Stream>) -> io::Result<(Self, Progress)> {
+        let (reader, progress) = stream::read(stream);
+        Ok((Self::read_from(Box::new(reader))?, progress))
+    }
+
+    fn read_from(source: Box<dyn MediaSource>) -> io::Result<Self> {
+        let source = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
         hint.with_extension("mp3");
         let mut format = symphonia::default::get_probe()
@@ -47,10 +68,11 @@ impl Song {
         revisions.sort_by_key(|revision| revision.info.short_name == "id3v1");
         let mut details = Details::default();
         let mut artwork = None;
+        let mut id = None;
         for revision in revisions {
+            id = id.or_else(|| read_id(&revision));
             read_tags(revision, &mut details, &mut artwork);
         }
-        fill_from_name(&mut details, path);
 
         let track = format
             .default_track(TrackType::Audio)
@@ -71,7 +93,9 @@ impl Song {
         Ok(Self {
             details,
             artwork,
+            id,
             rate,
+            damaged: 0,
             format,
             decoder,
             track,
@@ -90,7 +114,10 @@ impl Song {
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 // Damaged pieces are left out. The rest of the song still plays.
-                Err(Error::DecodeError(_)) => continue,
+                Err(Error::DecodeError(_)) => {
+                    self.damaged += 1;
+                    continue;
+                }
                 Err(_) => return None,
             };
             let channels = decoded.num_planes();
@@ -130,6 +157,21 @@ fn read_tags(revision: MetadataRevision, details: &mut Details, artwork: &mut Op
     }
 }
 
+fn read_id(revision: &MetadataRevision) -> Option<String> {
+    let mut frames = revision.media.tags.iter().map(|tag| &tag.raw);
+    let ours = frames.find(|frame| {
+        let owner = frame.sub_fields.iter().flatten().next();
+        frame.key == "UFID"
+            && owner.is_some_and(
+                |owner| matches!(&owner.value, RawValue::String(name) if ***name == *ID_OWNER),
+            )
+    })?;
+    match &ours.value {
+        RawValue::Binary(id) => String::from_utf8(id.to_vec()).ok(),
+        _ => None,
+    }
+}
+
 /// Some programs pad tags with spaces, zeros or line breaks.
 fn clean(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c.is_control())
@@ -157,9 +199,10 @@ fn unreadable(error: Error) -> io::Error {
     }
 }
 
-/// The title, artist and album of a song.
-pub fn details(path: &Path) -> io::Result<Details> {
-    Ok(Song::open(path)?.details)
+/// The title, artist and album of a song, and its id on the music site if it has one.
+pub fn details(path: &Path) -> io::Result<(Details, Option<String>)> {
+    let song = Song::open(path)?;
+    Ok((song.details, song.id))
 }
 
 /// The details of a song that can't be opened, taken from its file name.

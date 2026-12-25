@@ -1,4 +1,4 @@
-//! The on-screen keyboard for Wi-Fi passwords.
+//! The on-screen keyboard for passwords and email addresses.
 
 use std::time::{Duration, Instant};
 
@@ -8,9 +8,11 @@ use crate::network::Password;
 const LETTERS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
 const NUMBERS: [&str; 3] = ["1234567890", "-/:;()$&@\"", ".,?!'_#"];
 const SYMBOLS: [&str; 3] = ["[]{}%^*+=~", "\\|<>`", ".,?!'_#"];
+/// Longer than any real email address or password for an account.
+const LONGEST_LOGIN: usize = 100;
 /// Two taps on Shift within this time keep it on.
 const DOUBLE: Duration = Duration::from_millis(400);
-/// A password has 8 to 63 characters. 64 are the key itself, written as a number.
+/// A Wi-Fi password has 8 to 63 characters. 64 are the key itself, written as a number.
 const SHORTEST: usize = 8;
 const LONGEST: usize = 64;
 
@@ -41,8 +43,18 @@ pub enum Special {
     Symbols,
 }
 
+/// What is being typed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Purpose {
+    #[default]
+    WiFi,
+    Email,
+    Password,
+}
+
 #[derive(Default)]
 pub struct Keyboard {
+    purpose: Purpose,
     typed: String,
     pub layer: Layer,
     pub shift: Shift,
@@ -50,6 +62,13 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    pub fn new(purpose: Purpose) -> Self {
+        Self {
+            purpose,
+            ..Self::default()
+        }
+    }
+
     /// What is on the keys of each row.
     pub fn rows(&self) -> [Vec<char>; 3] {
         let rows = match self.layer {
@@ -63,7 +82,11 @@ impl Keyboard {
     /// Types the character that is on a key.
     pub fn type_text(&mut self, key: &str) {
         for key in key.chars().filter(|key| matches!(key, ' '..='~')) {
-            if self.typed.len() < LONGEST {
+            let longest = match self.purpose {
+                Purpose::WiFi => LONGEST,
+                _ => LONGEST_LOGIN,
+            };
+            if self.typed.len() < longest {
                 self.typed.push(key);
             }
             if self.shift == Shift::Once && key.is_ascii_alphabetic() {
@@ -107,15 +130,20 @@ impl Keyboard {
         Password(self.typed.clone())
     }
 
-    /// Whether this can be a password at all.
+    /// Whether this can be right at all.
     pub fn is_possible(&self) -> bool {
-        match self.typed.len() {
-            LONGEST => self.typed.bytes().all(|key| key.is_ascii_hexdigit()),
-            length => (SHORTEST..LONGEST).contains(&length),
+        match (self.purpose, self.typed.len()) {
+            (Purpose::Email, _) => is_email(&self.typed),
+            (Purpose::Password, length) => length > 0,
+            (_, LONGEST) => self.typed.bytes().all(|key| key.is_ascii_hexdigit()),
+            (_, length) => (SHORTEST..LONGEST).contains(&length),
         }
     }
 
     pub fn hint(&self) -> &'static str {
+        if self.purpose != Purpose::WiFi {
+            return "";
+        }
         match self.typed.len() {
             1..SHORTEST => "A password has at least 8 characters.",
             LONGEST if !self.is_possible() => "A password has at most 63 characters.",
@@ -129,6 +157,13 @@ impl Keyboard {
             _ => key.to_ascii_uppercase(),
         }
     }
+}
+
+fn is_email(text: &str) -> bool {
+    let (name, host) = text.split_once('@').unwrap_or_default();
+    let host = host.rsplit_once('.');
+    let whole = host.is_some_and(|(host, end)| !host.is_empty() && !end.is_empty());
+    !name.is_empty() && whole && !text.contains(' ') && text.matches('@').count() == 1
 }
 
 #[cfg(test)]
@@ -207,6 +242,37 @@ mod tests {
         assert_ne!(typed("1234567").hint(), "");
         assert_ne!(typed(&"x".repeat(64)).hint(), "");
         assert_eq!(typed("12345678").hint(), "");
+    }
+
+    #[test]
+    fn an_email_and_its_password_have_rules_of_their_own() {
+        let typed = |purpose, text| {
+            let mut keyboard = Keyboard::new(purpose);
+            keyboard.type_text(text);
+            keyboard
+        };
+        for (email, possible) in [
+            ("ann@example.com", true),
+            ("a.b+c@mail.example.org", true),
+            ("ann@example", false),
+            ("ann@.com", false),
+            ("ann@example.", false),
+            ("@example.com", false),
+            ("ann@b@example.com", false),
+            ("ann smith@example.com", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                typed(Purpose::Email, email).is_possible(),
+                possible,
+                "{email}"
+            );
+        }
+        assert!(typed(Purpose::Password, "x").is_possible());
+        assert!(!typed(Purpose::Password, "").is_possible());
+        // Longer than a Wi-Fi password may be.
+        let long = "x".repeat(80);
+        assert_eq!(typed(Purpose::Password, &long).text(true), long);
     }
 
     #[test]

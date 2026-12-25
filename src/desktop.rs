@@ -45,7 +45,9 @@ impl Desktop {
     ) {
         let desktop = self.clone();
         thread::spawn(move || {
-            desktop.flush();
+            if !desktop.save_all() {
+                eprintln!("desktop: not everything may be saved");
+            }
             match start() {
                 Ok(()) => {
                     println!("desktop: starting");
@@ -58,15 +60,14 @@ impl Desktop {
         });
     }
 
-    fn flush(&self) {
+    /// Saves what is left to save. Returns whether there was an answer in time.
+    pub fn save_all(&self) -> bool {
         let Ok(saved) = self.saved.lock() else {
-            return;
+            return false;
         };
         // An answer that came too late last time.
         while saved.try_recv().is_ok() {}
-        if self.save.send(Change::Flush).is_err() || saved.recv_timeout(SAVING).is_err() {
-            eprintln!("desktop: not everything may be saved");
-        }
+        self.save.send(Change::Flush).is_ok() && saved.recv_timeout(SAVING).is_ok()
     }
 }
 

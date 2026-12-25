@@ -3,7 +3,7 @@
 
 use std::{
     ffi::CStr,
-    io::{self, BufReader},
+    io::{self, BufReader, ErrorKind},
     net::Shutdown,
     os::unix::net::UnixStream,
     thread::{self, JoinHandle},
@@ -14,7 +14,18 @@ use pulseaudio::protocol::{
     self, Command as Message, CommandReply, Prop, ProtocolError, SubscriptionMask,
 };
 
+use crate::rescue::Answer;
+
 const PATIENCE: Duration = Duration::from_secs(4);
+
+/// Greets the sound system, as every program does before it can play anything.
+pub fn probe() -> Answer {
+    // Even a refusal is an answer, and so is a service that isn't running.
+    match Connection::open(c"Pi Music Player check").map_err(|error| error.kind()) {
+        Err(ErrorKind::WouldBlock | ErrorKind::TimedOut) => Answer::None,
+        _ => Answer::Some,
+    }
+}
 
 /// A connection for requests, and one that reports changes.
 pub struct Pulse {
@@ -129,5 +140,9 @@ impl Connection {
 }
 
 fn failed(error: ProtocolError) -> io::Error {
-    io::Error::other(error.to_string())
+    let kind = match &error {
+        ProtocolError::Io(error) => error.kind(),
+        _ => ErrorKind::Other,
+    };
+    io::Error::new(kind, error.to_string())
 }

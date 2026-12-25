@@ -8,10 +8,14 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Sender},
     thread,
+    time::{Duration, Instant},
 };
 
 /// Below this there may soon be no room for new songs.
-const NEARLY_FULL: u64 = 5_000_000_000;
+pub const NEARLY_FULL: u64 = 5_000_000_000;
+
+/// How long nobody hears of it again after pressing OK.
+const REMIND: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// In bytes. Like the "Used" and "Avail" of `df`, these leave out what is kept back for the
 /// system.
@@ -29,6 +33,36 @@ impl Space {
     /// From 0 to 1.
     pub fn used_share(self) -> f32 {
         self.used as f32 / (self.used + self.free).max(1) as f32
+    }
+}
+
+/// Decides when to say that there is no room for new songs.
+///
+/// Somebody who has read it can't do anything about it at once, so it comes back a day later.
+/// It stays until it is read, however long nobody is there.
+#[derive(Default)]
+pub struct Reminder {
+    full: bool,
+    read: Option<Instant>,
+}
+
+impl Reminder {
+    /// Whether to show it, now that this is known about the card.
+    pub fn heard(&mut self, full: bool, now: Instant) -> bool {
+        self.full = full;
+        if !full {
+            self.read = None;
+        }
+        full && self.read.is_none_or(|read| read + REMIND <= now)
+    }
+
+    pub fn read(&mut self, now: Instant) {
+        self.read = Some(now);
+    }
+
+    /// Whether to look again, because it would be shown again now.
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.full && self.read.is_some_and(|read| read + REMIND <= now)
     }
 }
 
@@ -61,7 +95,7 @@ pub fn start(folder: PathBuf, show: impl Fn(Option<Space>) + Send + 'static) -> 
 }
 
 /// The system keeps these numbers ready, so this doesn't read any file.
-fn space(folder: &Path) -> io::Result<Space> {
+pub fn space(folder: &Path) -> io::Result<Space> {
     let path = CString::new(folder.as_os_str().as_bytes())?;
     let mut about = MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: both pointers are valid during the call, and the result is only read if the call
@@ -111,6 +145,26 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn a_full_card_is_mentioned_once_a_day_until_there_is_room() {
+        let now = Instant::now();
+        let mut reminder = Reminder::default();
+        assert!(!reminder.heard(false, now));
+        // It stays until somebody reads it.
+        assert!(reminder.heard(true, now));
+        assert!(reminder.heard(true, now + 3 * REMIND));
+        reminder.read(now);
+        assert!(!reminder.heard(true, now + REMIND / 2));
+        assert!(!reminder.is_due(now + REMIND / 2));
+        assert!(reminder.is_due(now + REMIND));
+        assert!(reminder.heard(true, now + REMIND));
+        reminder.read(now + REMIND);
+        // With room again, the next time counts as new.
+        assert!(!reminder.heard(false, now + 2 * REMIND));
+        assert!(!reminder.is_due(now + 3 * REMIND));
+        assert!(reminder.heard(true, now + 2 * REMIND));
+    }
 
     #[test]
     fn numbers_are_easy_to_read() {
