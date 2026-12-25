@@ -52,9 +52,20 @@ pub enum Event {
     Shuffle(bool),
     /// Liked songs was chosen or is still chosen, but there are none.
     NoLikedSongs,
+    /// How many songs are liked and disliked. `None` if there are no songs at all.
+    Counts(Option<Counts>),
+    /// The songs that are liked or disliked, the latest first.
+    Listed(Tap, Vec<Entry>),
 }
 
-enum Command {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Counts {
+    pub liked: usize,
+    pub disliked: usize,
+}
+
+#[derive(Debug)]
+pub enum Command {
     Songs(Vec<Entry>),
     Start(List, bool),
     Previous,
@@ -65,6 +76,8 @@ enum Command {
     Undo,
     List(List),
     Shuffle(bool),
+    Show(Tap),
+    Put(PathBuf, Tap),
 }
 
 /// The buttons. Every call returns at once.
@@ -118,6 +131,23 @@ impl Controls {
         self.send(Command::Shuffle(shuffle));
     }
 
+    /// Asks for the songs that are liked or disliked.
+    pub fn show(&self, tap: Tap) {
+        self.send(Command::Show(tap));
+    }
+
+    /// Takes a song off the list of liked or disliked songs, or puts it back.
+    pub fn put(&self, song: PathBuf, tap: Tap) {
+        self.send(Command::Put(song, tap));
+    }
+
+    /// Buttons without a player. What they do can be read.
+    #[cfg(test)]
+    pub fn recorded() -> (Self, Receiver<Command>) {
+        let (sender, commands) = mpsc::channel();
+        (Self(sender), commands)
+    }
+
     fn send(&self, command: Command) {
         // The player only stops when the whole app does.
         let _ = self.0.send(command);
@@ -139,6 +169,8 @@ pub fn start(
             save,
             playlist: Playlist::default(),
             undo: None,
+            asked: None,
+            emptied_liked: false,
             early_list: None,
             list_chosen: false,
             shuffle_chosen: false,
@@ -163,6 +195,11 @@ struct Player<O, R> {
     save: Sender<Change>,
     playlist: Playlist,
     undo: Option<Undo>,
+    /// Whether taking the last song off the liked ones has just ended that list. Putting one
+    /// back returns to it.
+    emptied_liked: bool,
+    /// The songs somebody wanted to see before there were any.
+    asked: Option<Tap>,
     /// A list that was chosen before it was known which songs there are.
     early_list: Option<List>,
     /// What somebody chose since the start is newer than anything the library says.
@@ -228,6 +265,10 @@ where
                 }
                 self.playlist.set_songs(songs);
                 self.ready = true;
+                self.report_counts();
+                if let Some(tap) = self.asked.take() {
+                    self.obey(Command::Show(tap));
+                }
                 if !self.playlist.is_empty()
                     && let Some(list) = self.early_list.take()
                 {
@@ -290,6 +331,7 @@ where
                 }
             }
             Command::List(list) => {
+                self.emptied_liked = false;
                 if self.playlist.is_empty() {
                     self.early_list = Some(list);
                     return;
@@ -309,7 +351,45 @@ where
                 self.save(Change::Shuffle(shuffle));
                 (self.report)(Event::Shuffle(shuffle));
             }
+            Command::Show(tap) => {
+                self.emptied_liked = false;
+                // Answered again when the library says which songs there are.
+                self.asked = self.playlist.is_empty().then_some(tap);
+                if !self.ready {
+                    return;
+                }
+                let songs = self.playlist.tapped(tap).into_iter().cloned().collect();
+                (self.report)(Event::Listed(tap, songs));
+            }
+            Command::Put(song, tap) => {
+                if self.playlist.tap(&song) == Some(tap) {
+                    return;
+                }
+                self.set_tap(&song, Some(tap));
+                if tap == Tap::Liked && self.emptied_liked {
+                    self.emptied_liked = false;
+                    self.set_list(List::Liked);
+                }
+                self.emptied_liked |= self.leave_liked_for_good();
+                if tap == Tap::Disliked && self.playlist.current() == Some(&song) {
+                    // It began after it had been taken off the list. Nobody pressed a button
+                    // of the player, so a pause goes on.
+                    let paused = self.paused;
+                    self.change_song(Playlist::next);
+                    if paused {
+                        self.set_paused(true);
+                    }
+                }
+            }
         }
+    }
+
+    fn report_counts(&mut self) {
+        let counts = (!self.playlist.is_empty()).then(|| Counts {
+            liked: self.playlist.count(Tap::Liked),
+            disliked: self.playlist.count(Tap::Disliked),
+        });
+        (self.report)(Event::Counts(counts));
     }
 
     fn save(&self, change: Change) {
@@ -320,6 +400,7 @@ where
     fn set_tap(&mut self, song: &Path, tap: Option<Tap>) {
         self.playlist.set_tap(song, tap);
         self.save(Change::Tap(song.to_owned(), tap));
+        self.report_counts();
         if self.playlist.current() == Some(song) {
             (self.report)(Event::Liked(tap == Some(Tap::Liked)));
         }
@@ -536,6 +617,8 @@ mod tests {
         List(List),
         Shuffle(bool),
         NoLikedSongs,
+        Counts(Option<Counts>),
+        Listed(Tap, Vec<String>),
         Opened(u32),
         Cleared,
         Paused(bool),
@@ -639,6 +722,11 @@ mod tests {
                         Event::List(list) => Did::List(list),
                         Event::NoLikedSongs => Did::NoLikedSongs,
                         Event::Shuffle(shuffle) => Did::Shuffle(shuffle),
+                        Event::Counts(counts) => Did::Counts(counts),
+                        Event::Listed(tap, songs) => {
+                            let titles = songs.into_iter().map(|song| song.title);
+                            Did::Listed(tap, titles.collect())
+                        }
                     };
                     did.push(done);
                 },
@@ -660,7 +748,8 @@ mod tests {
         fn songs<'a>(&self, names: impl Iterator<Item = &'a str>) {
             let song = |name| Entry {
                 path: self.path(name),
-                tap: None,
+                title: name.into(),
+                ..Entry::default()
             };
             self.controls.songs(names.map(song).collect());
         }
@@ -932,6 +1021,7 @@ mod tests {
             Entry {
                 path: player.path(name),
                 tap,
+                ..Entry::default()
             }
         };
         let songs = vec![entry("a", None), entry("b", Some(Tap::Liked))];
@@ -953,5 +1043,112 @@ mod tests {
         let shared = player.shared.lock().unwrap();
         assert!(!shared.did.contains(&Did::NoLikedSongs));
         assert!(!shared.did.contains(&Did::List(List::All)));
+    }
+
+    fn counts(liked: usize, disliked: usize) -> Did {
+        Did::Counts(Some(Counts { liked, disliked }))
+    }
+
+    #[test]
+    fn a_list_opened_too_early_is_filled_when_the_songs_are_known() {
+        let player = Fixture::new("player-early-list", false, &[]);
+        // Nothing was found at first.
+        player.controls.show(Tap::Liked);
+        player.expect(&Did::Listed(Tap::Liked, vec![]));
+        player.folder.write("a", &song("a"));
+        let known = Entry {
+            path: player.path("a"),
+            title: "a".into(),
+            tap: Some(Tap::Liked),
+            turn: 1,
+            ..Entry::default()
+        };
+        player.controls.songs(vec![known.clone()]);
+        player.expect(&Did::Listed(Tap::Liked, vec!["a".into()]));
+        // It isn't sent again to a page that has it.
+        player.controls.songs(vec![known]);
+        player.controls.show(Tap::Disliked);
+        player.expect(&Did::Listed(Tap::Disliked, vec![]));
+        let listed = |did: &Did| matches!(did, Did::Listed(Tap::Liked, _));
+        assert!(!player.shared.lock().unwrap().did.iter().any(listed));
+    }
+
+    #[test]
+    fn the_last_liked_song_can_be_taken_off_and_put_back() {
+        let songs = ["a", "b"].map(|name| (name, song(name)));
+        let player = Fixture::new("player-put-liked", false, &songs);
+        let title = player.next_song();
+        let path = player.path(&title);
+        player.controls.like(path.clone());
+        player.controls.list(List::Liked);
+        player.expect(&Did::List(List::Liked));
+        player.saved();
+
+        player.controls.show(Tap::Liked);
+        player.expect(&Did::Listed(Tap::Liked, vec![title.clone()]));
+        player.controls.put(path.clone(), Tap::Neither);
+        player.expect(&counts(0, 0));
+        // The button on the player goes out too.
+        player.expect(&Did::Liked(false));
+        player.expect(&Did::List(List::All));
+        player.expect(&Did::NoLikedSongs);
+        player.controls.put(path.clone(), Tap::Liked);
+        player.expect(&counts(1, 0));
+        player.expect(&Did::Liked(true));
+        player.expect(&Did::List(List::Liked));
+        // A tap that comes twice changes nothing.
+        player.controls.put(path.clone(), Tap::Liked);
+        player.controls.show(Tap::Disliked);
+        player.expect(&Did::Listed(Tap::Disliked, vec![]));
+        let tap = |tap| format!("{:?}", Change::Tap(path.clone(), Some(tap)));
+        let expected = [
+            tap(Tap::Neither),
+            "List(All)".into(),
+            tap(Tap::Liked),
+            "List(Liked)".into(),
+        ];
+        assert_eq!(player.saved(), expected);
+        // The music has gone on all the time.
+        let shared = player.shared.lock().unwrap();
+        assert!(!shared.did.contains(&Did::Cleared));
+        drop(shared);
+        assert_eq!(player.titles(), [""; 0]);
+
+        // Whoever chooses a list meanwhile gets that one.
+        player.controls.put(path.clone(), Tap::Neither);
+        player.controls.list(List::All);
+        player.controls.put(path.clone(), Tap::Liked);
+        thread::sleep(IDLE);
+        assert_eq!(player.saved().last().unwrap(), &tap(Tap::Liked));
+    }
+
+    #[test]
+    fn a_disliked_song_plays_again_and_can_be_put_back() {
+        let songs = ["a", "b"].map(|name| (name, song(name)));
+        let player = Fixture::new("player-put-disliked", false, &songs);
+        let title = player.next_song();
+        let path = player.path(&title);
+        player.controls.dislike(path.clone());
+        let other = player.next_song();
+        assert_ne!(other, title);
+        player.controls.show(Tap::Disliked);
+        player.expect(&Did::Listed(Tap::Disliked, vec![title.clone()]));
+
+        player.controls.put(path.clone(), Tap::Neither);
+        player.expect(&counts(0, 0));
+        assert_eq!(player.titles(), [""; 0], "{other} should go on");
+        player.controls.next();
+        assert_eq!(player.next_song(), title);
+
+        // Now it is playing, so it ends. A pause doesn't.
+        player.controls.play_pause();
+        player.expect(&Did::Playing(false));
+        player.controls.put(path, Tap::Disliked);
+        player.expect(&counts(0, 1));
+        player.expect(&Did::Playing(false));
+        thread::sleep(2 * IDLE);
+        assert_eq!(player.titles(), [""; 0]);
+        player.controls.play_pause();
+        assert_eq!(player.next_song(), other);
     }
 }

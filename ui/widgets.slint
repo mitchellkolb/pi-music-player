@@ -25,22 +25,34 @@ export component Button inherits Rectangle {
     in property <bool> main;
     in property <color> fill: Theme.button;
     in property <bool> enabled: true;
+    /// In a list that scrolls, a finger that moves is meant for the list.
+    in property <bool> in-list;
+    /// The list is moving. A finger that comes down then only stops it.
+    in property <bool> list-moving;
     out property <color> text-color: !root.enabled ? Theme.quiet : root.main ? Theme.main-text : Theme.text;
     callback clicked();
     /// The finger has just come down.
     callback pressed();
 
+    property <bool> stops-list;
+
     border-radius: 12px;
     background: !root.enabled ? Theme.bar
-        : area.pressed ? (root.main ? Theme.main.darker(25%) : root.fill.brighter(root.fill == Theme.button ? 60% : 25%))
+        : area.pressed && !root.stops-list ? (root.main ? Theme.main.darker(25%) : root.fill.brighter(root.fill == Theme.button ? 60% : 25%))
         : root.main ? Theme.main : root.fill;
 
     area := TouchArea {
         enabled: root.enabled;
-        clicked => { root.clicked(); }
+        clicked => {
+            if !root.in-list || (!root.stops-list
+                && abs(self.mouse-x - self.pressed-x) < 20px && abs(self.mouse-y - self.pressed-y) < 20px) {
+                root.clicked();
+            }
+        }
         pointer-event(event) => {
             if event.kind == PointerEventKind.down {
                 Touches.count += 1;
+                root.stops-list = root.list-moving;
                 root.pressed();
             }
         }
@@ -101,6 +113,100 @@ export component Slider inherits Rectangle {
     }
 }
 
+/// Something that must not happen by accident. It takes a finger that stays on it for 3 seconds.
+export component HoldButton inherits Rectangle {
+    in property <string> label;
+    in property <string> label-held;
+    in property <bool> enabled: true;
+    callback held();
+
+    property <bool> holding;
+
+    border-radius: 12px;
+    background: root.enabled ? Theme.button : Theme.bar;
+
+    // Fills up meanwhile.
+    Rectangle {
+        x: 0;
+        width: root.holding ? parent.width : 0px;
+        border-radius: 12px;
+        background: Theme.tap;
+
+        animate width { duration: root.holding ? 3s : 0s; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                Touches.count += 1;
+                root.holding = true;
+                hold.restart();
+            } else if event.kind != PointerEventKind.move
+                || self.mouse-x < 0 || self.mouse-x > self.width
+                || self.mouse-y < 0 || self.mouse-y > self.height {
+                // Lifted, or no longer on the button. Coming back to it isn't enough.
+                root.holding = false;
+            }
+        }
+    }
+
+    hold := Timer {
+        interval: 3s;
+        running: root.holding;
+        triggered => {
+            if root.holding {
+                root.holding = false;
+                root.held();
+            }
+        }
+    }
+
+    Text {
+        text: root.holding ? root.label-held : root.label;
+        color: root.enabled ? Theme.text : Theme.quiet;
+        font-size: 26px;
+        font-weight: 600;
+    }
+}
+
+/// A list that follows the finger. It takes the whole width of the screen, and a bar beside the
+/// rows shows how much more there is.
+export component Scroller inherits Flickable {
+    /// Whether it moves or has only just stopped.
+    out property <bool> moving;
+
+    width: 1024px;
+
+    changed content-y => {
+        root.moving = true;
+        rest.restart();
+        // Scrolling is a way of using a page.
+        Touches.count += 1;
+    }
+
+    // Longer than a press needs to get from the list to a button in it.
+    rest := Timer {
+        interval: 250ms;
+        running: root.moving;
+        triggered => { root.moving = false; }
+    }
+
+    @children
+
+    // It would move with the list, so it has to move back.
+    if root.content-height > root.height: Rectangle {
+        property <float> place: clamp(-root.content-y / (root.content-height - root.height), 0, 1);
+
+        x: 1004px;
+        y: -root.content-y + (root.height - self.height) * self.place;
+        width: 8px;
+        height: max(48px, root.height * (root.height / root.content-height));
+        border-radius: 4px;
+        background: Theme.quiet;
+    }
+}
+
 /// Shows whether something is on. Whatever it is a part of gets the taps.
 export component Switch inherits Rectangle {
     in property <bool> on;
@@ -126,7 +232,8 @@ export component Row inherits Button {
 
     x: 32px;
     width: 960px;
-    height: 88px;
+    height: 96px;
+    in-list: true;
 
     Text {
         x: 28px;

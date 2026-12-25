@@ -74,6 +74,8 @@ pub enum Change {
     Speaker(String),
     /// Whether Bluetooth is switched on.
     Bluetooth(bool),
+    /// Nothing new, only a request to try again now what couldn't be saved so far.
+    Flush,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -198,13 +200,29 @@ impl Library {
     pub fn songs(&self) -> rusqlite::Result<Vec<Entry>> {
         self.database
             .prepare(
-                "SELECT file, choice FROM songs LEFT JOIN taps USING (file) WHERE NOT missing
+                // Every tap is a new row in its table, so the numbers of the rows show in which
+                // order they were made.
+                "SELECT file, title, artist, choice, taps.rowid
+                 FROM songs LEFT JOIN taps USING (file) WHERE NOT missing
                  ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, file",
             )?
             .query_map([], |row| {
-                let choice: Option<String> = row.get(1)?;
+                let path = self.folder.join(row.get::<_, String>(0)?);
+                let details = match (row.get(1)?, row.get(2)?) {
+                    (Some(title), Some(artist)) => Details {
+                        title,
+                        artist,
+                        ..Details::default()
+                    },
+                    // The file hasn't been read yet.
+                    _ => song::details_from_name(&path),
+                };
+                let choice: Option<String> = row.get(3)?;
                 Ok(Entry {
-                    path: self.folder.join(row.get::<_, String>(0)?),
+                    path,
+                    title: details.title,
+                    artist: details.artist,
+                    turn: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     tap: match choice.as_deref() {
                         Some("liked") => Some(Tap::Liked),
                         Some("disliked") => Some(Tap::Disliked),
@@ -214,6 +232,14 @@ impl Library {
                 })
             })?
             .collect()
+    }
+
+    /// How much room the songs take, in bytes.
+    pub fn size(&self) -> rusqlite::Result<u64> {
+        let sql = "SELECT total(size) FROM songs WHERE NOT missing";
+        self.database
+            .query_row(sql, [], |row| row.get::<_, f64>(0))
+            .map(|size| size as u64)
     }
 
     pub fn settings(&self) -> Settings {
@@ -276,6 +302,7 @@ impl Library {
                     save_tap(&all, path, *tap)?;
                     continue;
                 }
+                Change::Flush => continue,
                 Change::List(List::All) => ("list", "all".into()),
                 Change::List(List::Liked) => ("list", "liked".into()),
                 Change::Shuffle(on) => ("shuffle", if *on { "on" } else { "off" }.into()),
@@ -424,25 +451,28 @@ fn can_read_settings(file: &Connection) -> bool {
 fn copy_choices(from: &Connection, to: &Connection) -> rusqlite::Result<()> {
     for (table, name, value) in [("settings", "name", "value"), ("taps", "file", "choice")] {
         // Reading in order stops at the first damaged page.
-        let sql = format!("SELECT {name}, {value} FROM {table} NOT INDEXED");
-        let mut rows: HashMap<String, String> =
-            readable(from, &sql, |row| Ok((row.get(0)?, row.get(1)?)))
-                .into_iter()
-                .collect();
+        let sql = format!("SELECT {name}, rowid, {value} FROM {table} NOT INDEXED");
+        let mut rows: HashMap<String, (i64, String)> = readable(from, &sql, |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+        })
+        .into_iter()
+        .collect();
         // The names are also in an index, on other pages, and it leads to the rest one by one.
-        let names: Vec<String> = readable(from, &format!("SELECT {name} FROM {table}"), |row| {
-            row.get(0)
-        });
+        let sql = format!("SELECT {name}, rowid FROM {table}");
+        let names: Vec<(String, i64)> = readable(from, &sql, |row| Ok((row.get(0)?, row.get(1)?)));
         let sql = format!("SELECT {value} FROM {table} WHERE {name} = ?");
-        for name in names {
+        for (name, number) in names {
             if !rows.contains_key(&name)
                 && let Ok(value) = from.query_row(&sql, [&name], |row| row.get(0))
             {
-                rows.insert(name, value);
+                rows.insert(name, (number, value));
             }
         }
+        // The order says which taps are the latest.
+        let mut rows: Vec<_> = rows.into_iter().collect();
+        rows.sort_by_key(|(_, (number, _))| *number);
         let sql = format!("INSERT OR REPLACE INTO {table} ({name}, {value}) VALUES (?, ?)");
-        for (name, value) in &rows {
+        for (name, (_, value)) in &rows {
             to.execute(&sql, [name, value])?;
         }
         if table == "taps" {
@@ -879,11 +909,98 @@ mod tests {
             library.save(&[Change::Tap("a.mp3".into(), tap)]).unwrap();
             assert_eq!(taps(&library), [tap]);
         }
+        assert!(library.size().unwrap() > 0);
         fs::remove_file(folder.path().join("a.mp3")).unwrap();
         library.refresh().unwrap();
-        folder.write("a.mp3", &Mp3::new().tags("Other", "Bob", "").build());
+        // A song that isn't there isn't listed and takes no room, but the choice stays.
+        assert_eq!(taps(&library), []);
+        assert_eq!(library.size().unwrap(), 0);
+        let data = Mp3::new().tags("Other", "Bob", "").build();
+        folder.write("a.mp3", &data);
         library.refresh().unwrap();
         assert_eq!(taps(&library), [Some(Tap::Disliked)]);
+        assert_eq!(library.size().unwrap(), data.len() as u64);
+    }
+
+    /// The liked songs, the latest first.
+    fn liked(library: &Library) -> Vec<(String, String)> {
+        let mut songs = library.songs().unwrap();
+        songs.retain(|song| song.tap == Some(Tap::Liked));
+        songs.sort_by_key(|song| -song.turn);
+        let songs = songs.into_iter();
+        songs.map(|song| (song.title, song.artist)).collect()
+    }
+
+    #[test]
+    fn it_is_known_which_songs_were_liked_last() {
+        let folder = Folder::new("library-order");
+        for name in ["a", "b", "c", "d"] {
+            let data = Mp3::new().tags(name, "Ann", "").build();
+            folder.write(&format!("{name} by File.mp3"), &data);
+        }
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        for name in ["c", "a", "d", "b", "a"] {
+            like(&mut library, &format!("{name} by File.mp3")).unwrap();
+        }
+        let expected = |artist: &str| ["a", "b", "d", "c"].map(|name| (name.into(), artist.into()));
+        // Before the files have been read, their names have to do.
+        assert_eq!(liked(&library), expected("File"));
+        library.read_details().unwrap();
+        assert_eq!(liked(&library), expected("Ann"));
+        drop(library);
+        assert_eq!(liked(&open(&folder)), expected("Ann"));
+
+        // Also after the database had to be replaced.
+        damage(&folder, "songs");
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        library.read_details().unwrap();
+        assert_eq!(liked(&library), expected("Ann"));
+    }
+
+    #[test]
+    fn version_0_6_0_and_this_one_can_take_turns() {
+        let folder = Folder::new("library-0-6-0");
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            folder.write(name, &Mp3::new().tags(name, "Ann", "").build());
+        }
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        library.read_details().unwrap();
+        for name in ["b.mp3", "c.mp3"] {
+            like(&mut library, name).unwrap();
+        }
+        library.save(&[Change::Flush]).unwrap();
+        drop(library);
+
+        // What 0.6.0 reads and writes.
+        let database = Connection::open(folder.path().join("library.db")).unwrap();
+        let sql = "SELECT file, choice FROM songs LEFT JOIN taps USING (file) WHERE NOT missing
+                   ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, file";
+        let found: Vec<(String, Option<String>)> = database
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let liked_then = Some("liked".to_owned());
+        let expected = [
+            ("a.mp3".to_owned(), None),
+            ("b.mp3".to_owned(), liked_then.clone()),
+            ("c.mp3".to_owned(), liked_then),
+        ];
+        assert_eq!(found, expected);
+        for file in ["a.mp3", "b.mp3"] {
+            let sql = "INSERT OR REPLACE INTO taps (file, choice) VALUES (?, 'liked')";
+            database.execute(sql, [file]).unwrap();
+        }
+        drop(database);
+
+        let library = open(&folder);
+        let titles: Vec<_> = liked(&library).into_iter().map(|song| song.0).collect();
+        assert_eq!(titles, ["b.mp3", "a.mp3", "c.mp3"]);
     }
 
     #[test]

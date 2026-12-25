@@ -1,6 +1,7 @@
 //! Which song comes next.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -12,7 +13,7 @@ const HISTORY: usize = 500;
 /// liked and disliked at the same time.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tap {
-    /// A like that was taken back. Not the same as never having tapped anything.
+    /// A like or dislike that was taken back. Not the same as never having tapped anything.
     Neither,
     Liked,
     Disliked,
@@ -26,10 +27,14 @@ pub enum List {
     Liked,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub path: PathBuf,
+    pub title: String,
+    pub artist: String,
     pub tap: Option<Tap>,
+    /// Which tap it was. Later ones have higher numbers.
+    pub turn: i64,
 }
 
 pub struct Playlist {
@@ -45,8 +50,11 @@ pub struct Playlist {
     position: usize,
     /// Songs that don't come up again until all the others have.
     played: HashSet<PathBuf>,
-    /// Taps made since the start. They are newer than anything the library says.
-    tapped: HashMap<PathBuf, Option<Tap>>,
+    /// Taps made since the start, with their turns. They are newer than anything the library
+    /// says.
+    tapped: HashMap<PathBuf, (Option<Tap>, i64)>,
+    /// The highest turn so far.
+    turn: i64,
 }
 
 impl Default for Playlist {
@@ -60,6 +68,7 @@ impl Default for Playlist {
             position: 0,
             played: HashSet::new(),
             tapped: HashMap::new(),
+            turn: 0,
         }
     }
 }
@@ -68,8 +77,11 @@ impl Playlist {
     /// Replaces what is known about the songs. The current song stays the current one.
     pub fn set_songs(&mut self, mut songs: Vec<Entry>) {
         for song in &mut songs {
-            if let Some(tap) = self.tapped.get(&song.path) {
-                song.tap = *tap;
+            self.turn = self.turn.max(song.turn);
+            if let Some(tapped) = self.tapped.get(&song.path) {
+                song.tap = tapped.0;
+                // The library knows better when it could only be read later.
+                song.turn = song.turn.max(tapped.1);
             }
         }
         let places = songs.iter().enumerate();
@@ -93,6 +105,19 @@ impl Playlist {
         self.songs.iter().any(|song| song.tap == Some(Tap::Liked))
     }
 
+    pub fn count(&self, tap: Tap) -> usize {
+        let tapped = self.songs.iter().filter(|song| song.tap == Some(tap));
+        tapped.count()
+    }
+
+    /// The songs that were tapped like this, the latest first.
+    pub fn tapped(&self, tap: Tap) -> Vec<&Entry> {
+        let tapped = self.songs.iter().filter(|song| song.tap == Some(tap));
+        let mut tapped: Vec<&Entry> = tapped.collect();
+        tapped.sort_by_key(|song| Reverse(song.turn));
+        tapped
+    }
+
     /// Random or fixed order. The current song stays the current one.
     pub fn set_shuffle(&mut self, shuffle: bool) {
         if self.shuffle != shuffle {
@@ -107,9 +132,11 @@ impl Playlist {
     }
 
     pub fn set_tap(&mut self, path: &Path, tap: Option<Tap>) {
-        self.tapped.insert(path.to_owned(), tap);
+        self.turn += 1;
+        self.tapped.insert(path.to_owned(), (tap, self.turn));
         if let Some(place) = self.places.get(path) {
-            self.songs[*place].tap = tap;
+            let song = &mut self.songs[*place];
+            (song.tap, song.turn) = (tap, self.turn);
         }
     }
 
@@ -236,7 +263,7 @@ mod tests {
         let mut playlist = Playlist::default();
         let song = |n: usize| Entry {
             path: n.to_string().into(),
-            tap: None,
+            ..Entry::default()
         };
         playlist.set_songs((0..count).map(song).collect());
         playlist.next();
@@ -375,6 +402,7 @@ mod tests {
         let old = playlist.songs.iter().map(|song| Entry {
             path: song.path.clone(),
             tap: Some(Tap::Liked),
+            ..Entry::default()
         });
         let old = old.collect();
         playlist.set_songs(old);
@@ -404,5 +432,73 @@ mod tests {
             one.go_to(Path::new("0"));
             assert_eq!(one.current(), Some(Path::new("0")));
         }
+    }
+
+    #[test]
+    fn a_song_taken_off_a_list_is_treated_like_any_other() {
+        let mut playlist = playlist(6);
+        for song in [2, 4, 1] {
+            tap(&mut playlist, song, Tap::Disliked);
+        }
+        tap(&mut playlist, 0, Tap::Liked);
+        let paths = |playlist: &Playlist, tap| {
+            let songs = playlist.tapped(tap).into_iter();
+            songs.map(|song| song.path.clone()).collect::<Vec<_>>()
+        };
+        // The latest first.
+        let expected = ["1", "4", "2"].map(PathBuf::from);
+        assert_eq!(paths(&playlist, Tap::Disliked), expected);
+        assert_eq!(playlist.count(Tap::Disliked), 3);
+
+        songs(&mut playlist, 6);
+        tap(&mut playlist, 4, Tap::Neither);
+        assert_eq!(
+            paths(&playlist, Tap::Disliked),
+            ["1", "2"].map(PathBuf::from)
+        );
+        let heard = songs(&mut playlist, 12);
+        assert!(heard.contains(&"4".into()) && !heard.contains(&"2".into()));
+
+        // Put back, it is the latest.
+        tap(&mut playlist, 2, Tap::Disliked);
+        assert_eq!(
+            paths(&playlist, Tap::Disliked),
+            ["2", "1"].map(PathBuf::from)
+        );
+        tap(&mut playlist, 0, Tap::Neither);
+        assert!(!playlist.has_liked_songs());
+        assert_eq!(playlist.count(Tap::Liked), 0);
+    }
+
+    #[test]
+    fn taps_from_before_the_start_are_older_than_new_ones() {
+        let entry = |name: &str, turn| Entry {
+            path: name.into(),
+            tap: Some(Tap::Liked),
+            turn,
+            ..Entry::default()
+        };
+        let known = vec![entry("a", 7), entry("b", 90), entry("c", 8)];
+        let mut playlist = Playlist::default();
+        playlist.set_songs(known.clone());
+        playlist.set_tap(Path::new("a"), Some(Tap::Liked));
+        // The library says once more what it has, and hasn't saved the last tap yet.
+        playlist.set_songs(known);
+        let songs = playlist.tapped(Tap::Liked).into_iter();
+        let songs: Vec<_> = songs.map(|song| song.path.clone()).collect();
+        assert_eq!(songs, ["a", "b", "c"].map(PathBuf::from));
+
+        // At first the disk couldn't be read, so nobody knew how many there were.
+        let mut playlist = Playlist::default();
+        let unknown = ["a", "b", "c"].map(|name| Entry {
+            tap: None,
+            ..entry(name, 0)
+        });
+        playlist.set_songs(unknown.to_vec());
+        playlist.set_tap(Path::new("c"), Some(Tap::Liked));
+        playlist.set_songs(vec![entry("a", 7), entry("b", 8), entry("c", 9)]);
+        let songs = playlist.tapped(Tap::Liked).into_iter();
+        let songs: Vec<_> = songs.map(|song| song.path.clone()).collect();
+        assert_eq!(songs, ["c", "b", "a"].map(PathBuf::from));
     }
 }

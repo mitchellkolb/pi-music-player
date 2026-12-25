@@ -2,6 +2,7 @@ mod audio;
 mod bluetooth;
 mod chooser;
 mod clock;
+mod desktop;
 mod joiner;
 mod keeper;
 mod keyboard;
@@ -14,6 +15,7 @@ mod playlist;
 mod pulse;
 mod song;
 mod speaker;
+mod storage;
 mod systemd;
 #[cfg(test)]
 mod testing;
@@ -33,11 +35,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use joiner::{End, Tap};
+use desktop::Desktop;
+use joiner::End;
 use keeper::News;
 use keyboard::{Keyboard, Layer, Shift, Special};
-use player::{Event, Notice};
-use playlist::List;
+use player::{Controls, Event, Notice};
+use playlist::{Entry, List, Tap};
 use semver::Version;
 use slint::{
     Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
@@ -56,6 +59,7 @@ const DATA: &str = "/var/lib/pi-music";
 fn main() -> Result<(), Box<dyn Error>> {
     let version: Version = env!("CARGO_PKG_VERSION").parse()?;
     println!("pi-music-player {version} starting");
+    systemd::allow_many_files();
 
     let app = App::new()?;
     app.set_version(version.to_string().into());
@@ -150,7 +154,8 @@ fn start_music(app: &App) {
         let _ = weak.upgrade_in_event_loop(show(event));
     };
     let controls = player::start(audio::open, show_event, save.clone());
-    let speaker = start_speaker(app, save);
+    let speaker = start_speaker(app, save.clone());
+    start_lists(app, controls.clone());
 
     let buttons = controls.clone();
     app.on_previous(move || buttons.previous());
@@ -173,6 +178,13 @@ fn start_music(app: &App) {
 
     let data = env::var_os("PI_MUSIC_DATA").map_or_else(|| DATA.into(), PathBuf::from);
     let songs = env::var_os("PI_MUSIC_SONGS").map_or_else(|| data.join("songs"), PathBuf::from);
+    let (flushed, saved) = mpsc::channel();
+    start_desktop(app, Desktop::new(save, saved), desktop::start);
+    let weak = app.as_weak();
+    let storage = storage::start(songs.clone(), move |space| {
+        let _ = weak.upgrade_in_event_loop(move |app| show_space(&app, space));
+    });
+    app.on_look_at_storage(move || storage.look());
     let weak = app.as_weak();
     thread::spawn(move || {
         let report = |news| match news {
@@ -181,7 +193,18 @@ fn start_music(app: &App) {
                 volume.start_with(settings.volume);
                 speaker.start_with(settings.sound);
             }
-            News::Songs(songs) => controls.songs(songs),
+            News::Songs(songs) => {
+                let count = storage::songs(songs.len());
+                controls.songs(songs);
+                let _ = weak.upgrade_in_event_loop(move |app| app.set_songs_count(count.into()));
+            }
+            News::Size(size) => {
+                let size = storage::size(size);
+                let _ = weak.upgrade_in_event_loop(move |app| app.set_songs_size(size.into()));
+            }
+            News::Flushed => {
+                let _ = flushed.send(());
+            }
             News::Saved(saved) => {
                 let _ = weak.upgrade_in_event_loop(move |app| app.set_unsaved(!saved));
             }
@@ -189,6 +212,79 @@ fn start_music(app: &App) {
         if let Err(error) = keeper::run(songs, data.join("library.db"), &changes, report) {
             eprintln!("library: {error}");
         }
+    });
+}
+
+/// Connects the pages with the liked and the disliked songs.
+fn start_lists(app: &App, controls: Controls) {
+    let (weak, buttons) = (app.as_weak(), controls.clone());
+    app.on_list_songs(move |disliked| {
+        if let Some(app) = weak.upgrade() {
+            app.set_songs_listed(false);
+            buttons.show(if disliked { Tap::Disliked } else { Tap::Liked });
+        }
+    });
+    let weak = app.as_weak();
+    app.on_close_songs(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_songs_listed(false);
+            app.set_listed_songs(ModelRc::default());
+        }
+    });
+    let weak = app.as_weak();
+    app.on_tap_listed_song(move |n| {
+        let Some(app) = weak.upgrade() else { return };
+        let songs = app.get_listed_songs();
+        let Some(mut song) = songs.row_data(n as usize) else {
+            return;
+        };
+        song.off = !song.off;
+        let tap = match app.get_screen() {
+            _ if song.off => Tap::Neither,
+            Screen::Disliked => Tap::Disliked,
+            _ => Tap::Liked,
+        };
+        controls.put(song.key.as_str().into(), tap);
+        // Only this row changes, and it stays where it is.
+        songs.set_row_data(n as usize, song);
+    });
+}
+
+fn listed(song: Entry) -> ListedSong {
+    ListedSong {
+        key: song.path.to_string_lossy().as_ref().into(),
+        title: song.title.into(),
+        artist: song.artist.into(),
+        off: false,
+    }
+}
+
+fn show_space(app: &App, space: Option<storage::Space>) {
+    let text = |bytes: fn(storage::Space) -> u64| {
+        space.map_or_else(String::new, |space| storage::size(bytes(space)))
+    };
+    app.set_free_space(text(|space| space.free).into());
+    app.set_used_space(text(|space| space.used).into());
+    app.set_used_share(space.map_or(0.0, storage::Space::used_share));
+    app.set_nearly_full(space.is_some_and(storage::Space::is_nearly_full));
+}
+
+/// Connects the button that opens the desktop.
+fn start_desktop(
+    app: &App,
+    desktop: Desktop,
+    start: impl Fn() -> std::io::Result<()> + Clone + Send + 'static,
+) {
+    let weak = app.as_weak();
+    app.on_open_desktop(move || {
+        println!("desktop: wanted");
+        let weak = weak.clone();
+        desktop.open(start.clone(), move || {
+            let _ = weak.upgrade_in_event_loop(|app| {
+                app.set_leaving(false);
+                app.set_leaving_message("The desktop can't be opened.".into());
+            });
+        });
     });
 }
 
@@ -317,10 +413,10 @@ fn show_wifi(app: &App, view: joiner::View, end: Option<End>) {
         connected: row.connected,
         ours: row.ours,
         tap: match row.tap {
-            Tap::Nothing => NetworkTap::Nothing,
-            Tap::Connect => NetworkTap::Connect,
-            Tap::Password => NetworkTap::Password,
-            Tap::Confirm => NetworkTap::Confirm,
+            joiner::Tap::Nothing => NetworkTap::Nothing,
+            joiner::Tap::Connect => NetworkTap::Connect,
+            joiner::Tap::Password => NetworkTap::Password,
+            joiner::Tap::Confirm => NetworkTap::Confirm,
         },
     });
     show_rows(&app.get_networks(), networks);
@@ -442,6 +538,31 @@ fn show(event: Event) -> Box<dyn FnOnce(App) + Send> {
         Event::NoLikedSongs => Box::new(|app| {
             app.invoke_show_message("You have no liked songs, so all songs are playing.".into());
         }),
+        Event::Counts(counts) => Box::new(move |app| {
+            let text = |count| match count {
+                0 => "None".into(),
+                count => storage::songs(count).into(),
+            };
+            app.set_has_music(counts.is_some());
+            app.set_liked_count(counts.map(|now| text(now.liked)).unwrap_or_default());
+            app.set_disliked_count(counts.map(|now| text(now.disliked)).unwrap_or_default());
+        }),
+        Event::Listed(tap, songs) => {
+            let songs: Vec<ListedSong> = songs.into_iter().map(listed).collect();
+            Box::new(move |app| {
+                let wanted = match app.get_screen() {
+                    Screen::Liked => Some(Tap::Liked),
+                    Screen::Disliked => Some(Tap::Disliked),
+                    _ => None,
+                };
+                // Somebody may have moved on already, or tapped a song of an earlier answer.
+                let open = !app.get_songs_listed() || app.get_listed_songs().row_count() == 0;
+                if wanted == Some(tap) && open {
+                    app.set_listed_songs(ModelRc::new(VecModel::from(songs)));
+                    app.set_songs_listed(true);
+                }
+            })
+        }
     }
 }
 
@@ -525,14 +646,23 @@ fn save_snapshot(window: &slint::Window, path: &Path) -> Result<(), Box<dyn Erro
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::{cell::Cell, io, sync::Mutex};
 
-    use slint::platform::{
-        Platform, PointerEventButton, WindowAdapter, WindowEvent,
-        software_renderer::MinimalSoftwareWindow,
+    use i_slint_core::{
+        input::TouchPhase::{self, Ended, Moved, Started},
+        lengths::LogicalPoint,
+        platform::InternalEvent,
+    };
+    use slint::{
+        EventLoopError, ModelTracker,
+        platform::{
+            EventLoopProxy, Platform, PointerEventButton, WindowAdapter, WindowEvent,
+            software_renderer::MinimalSoftwareWindow,
+        },
     };
 
     use super::*;
+    use crate::testing::{Folder, Mp3};
 
     #[test]
     fn artwork_is_decoded_or_left_out() {
@@ -543,7 +673,27 @@ mod tests {
     }
 
     /// A screen that nobody sees, with a clock that only moves when the test says so.
-    struct Screenless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+    struct Screenless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>, Queue);
+
+    /// What other threads want to do on the screen.
+    #[derive(Clone, Default)]
+    struct Queue(Arc<Mutex<Vec<Job>>>);
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    impl EventLoopProxy for Queue {
+        fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+            Ok(())
+        }
+
+        fn invoke_from_event_loop(
+            &self,
+            event: Box<dyn FnOnce() + Send>,
+        ) -> Result<(), EventLoopError> {
+            self.0.lock().unwrap().push(event);
+            Ok(())
+        }
+    }
 
     impl Platform for Screenless {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
@@ -553,11 +703,16 @@ mod tests {
         fn duration_since_start(&self) -> Duration {
             self.1.get()
         }
+
+        fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+            Some(Box::new(self.2.clone()))
+        }
     }
 
     struct Finger {
         app: App,
         time: Rc<Cell<Duration>>,
+        queue: Queue,
     }
 
     impl Finger {
@@ -593,14 +748,52 @@ mod tests {
             self.app.set_screen(screen);
             self.wait(Duration::from_millis(20));
         }
+
+        /// One of several fingers, as the touchscreen reports them.
+        fn touch(&self, id: i32, (x, y): (f32, f32), phase: TouchPhase) {
+            let event = InternalEvent::Touch {
+                id,
+                position: LogicalPoint::new(x, y),
+                phase,
+                event_time: None,
+                history: Default::default(),
+            };
+            let window = self.app.window();
+            window.dispatch_event(WindowEvent::internal(event));
+        }
+
+        /// Drags upwards in small steps and lets go, after which the list may go on moving.
+        fn swipe(&self, (x, y): (f32, f32), distance: f32, time: u64) {
+            self.touch(0, (x, y), Started);
+            let steps = time / 10;
+            for step in 1..=steps {
+                self.wait(Duration::from_millis(10));
+                let place = y - distance * step as f32 / steps as f32;
+                self.touch(0, (x, place), Moved);
+            }
+            self.touch(0, (x, y - distance), Ended);
+        }
+
+        /// Lets the other threads work until this is the case.
+        fn wait_until(&self, what: &str, done: impl Fn(&App) -> bool) {
+            let start = Instant::now();
+            while !done(&self.app) {
+                assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
+                thread::sleep(Duration::from_millis(2));
+                let events = std::mem::take(&mut *self.queue.0.lock().unwrap());
+                events.into_iter().for_each(|event| event());
+                self.wait(Duration::from_millis(10));
+            }
+        }
     }
 
     /// Everything here shares one screen, because there can only be one.
     #[test]
-    fn the_wifi_pages_do_what_the_finger_wants() {
+    fn the_pages_do_what_the_finger_wants() {
         let window = MinimalSoftwareWindow::new(Default::default());
         let time = Rc::new(Cell::new(Duration::ZERO));
-        let platform = Screenless(window.clone(), time.clone());
+        let queue = Queue::default();
+        let platform = Screenless(window.clone(), time.clone(), queue.clone());
         slint::platform::set_platform(Box::new(platform)).unwrap();
         let app = App::new().unwrap();
         window.set_size(slint::PhysicalSize::new(1024, 600));
@@ -612,7 +805,7 @@ mod tests {
         let cancelled = Rc::new(Cell::new(0));
         let count = cancelled.clone();
         app.on_cancel_network(move || count.set(count.get() + 1));
-        let finger = Finger { app, time };
+        let finger = Finger { app, time, queue };
 
         every_key_types_what_it_shows(&finger);
         delete_repeats_while_it_is_held(&finger);
@@ -621,6 +814,13 @@ mod tests {
         a_tap_never_opens_another_network(&finger);
         a_second_finger_never_costs_a_letter(&finger);
         an_open_network_is_joined_from_its_question(&finger);
+
+        scrolling_the_settings_opens_nothing(&finger);
+        the_desktop_takes_a_finger_that_stays_for_three_seconds(&finger);
+        a_long_list_reads_only_what_it_shows(&finger);
+        a_song_stays_in_its_place_when_it_is_taken_off(&finger);
+        scrolling_counts_as_using_a_page(&finger);
+        the_lists_and_the_player_agree(&finger);
     }
 
     const SHIFT: (f32, f32) = (80.0, 446.0);
@@ -756,21 +956,9 @@ mod tests {
     }
 
     fn a_second_finger_never_costs_a_letter(finger: &Finger) {
-        use i_slint_core::{
-            input::TouchPhase::{self, Ended, Started},
-            lengths::LogicalPoint,
-            platform::InternalEvent,
-        };
         let app = &finger.app;
-        let touch = |id: i32, (x, y): (f32, f32), phase: TouchPhase| {
-            let event = InternalEvent::Touch {
-                id,
-                position: LogicalPoint::new(x, y),
-                phase,
-                event_time: None,
-                history: Default::default(),
-            };
-            app.window().dispatch_event(WindowEvent::internal(event));
+        let touch = |id, position, phase| {
+            finger.touch(id, position, phase);
             finger.wait(Duration::from_millis(30));
         };
         let [q, w, e, r] = [0.0, 1.0, 2.0, 3.0].map(|n| (57.5 + 101.0 * n, 246.0));
@@ -861,5 +1049,382 @@ mod tests {
         finger.wait(Duration::from_millis(20));
         finger.tap(708.0, 380.0);
         assert_eq!(*pressed.borrow(), ["join open"]);
+    }
+
+    const MOMENT: Duration = Duration::from_millis(300);
+
+    fn scrolling_the_settings_opens_nothing(finger: &Finger) {
+        let app = &finger.app;
+        let toggled = Rc::new(Cell::new(0));
+        let count = toggled.clone();
+        app.on_choose_shuffle(move |_| count.set(count.get() + 1));
+        let begin = || {
+            finger.open(Screen::Player);
+            finger.tap(964.0, 36.0);
+            finger.wait(MOMENT);
+            assert_eq!(app.get_screen(), Screen::Settings);
+        };
+        let untouched = |what: &str| {
+            assert_eq!(app.get_screen(), Screen::Settings, "{what}");
+            assert_eq!(toggled.get(), 0, "{what}");
+        };
+        // Every row, slowly and fast, a little and a lot, up and down.
+        for y in [144.0, 256.0, 368.0, 480.0, 580.0] {
+            for (distance, time) in [
+                (30.0, 100),
+                (30.0, 400),
+                (300.0, 60),
+                (300.0, 600),
+                (-90.0, 90),
+            ] {
+                begin();
+                finger.swipe((500.0, y), distance, time);
+                finger.wait(2 * MOMENT);
+                untouched(&format!("{y} {distance} {time}"));
+            }
+        }
+
+        // A tap that stops a moving list, short or long.
+        for time in [30, 300] {
+            begin();
+            finger.swipe((500.0, 560.0), 120.0, 40);
+            finger.wait(Duration::from_millis(50));
+            let there = (500.0, 300.0);
+            finger.touch(0, there, Started);
+            finger.wait(Duration::from_millis(time));
+            finger.touch(0, there, Ended);
+            untouched("stopping");
+        }
+
+        // A finger that has rested for a while before it moves.
+        begin();
+        finger.touch(0, (500.0, 340.0), Started);
+        finger.wait(Duration::from_millis(800));
+        for step in 1..=5 {
+            finger.touch(0, (500.0, 340.0 + 10.0 * step as f32), Moved);
+            finger.wait(Duration::from_millis(20));
+        }
+        finger.touch(0, (500.0, 390.0), Ended);
+        untouched("resting");
+
+        // Taps still work, before and after scrolling, and the way back leads to the same place.
+        begin();
+        finger.tap(500.0, 368.0);
+        assert_eq!(toggled.replace(0), 1);
+        for _ in 0..3 {
+            finger.swipe((500.0, 560.0), 400.0, 100);
+            finger.wait(Duration::from_secs(3));
+        }
+        for _ in 0..2 {
+            finger.tap(500.0, 392.0);
+            finger.wait(MOMENT);
+            assert_eq!(app.get_screen(), Screen::Update);
+            finger.tap(90.0, 36.0);
+            finger.wait(MOMENT);
+            assert_eq!(app.get_screen(), Screen::Settings);
+        }
+    }
+
+    /// The middle of the button at the end of the settings.
+    const LEAVE: (f32, f32) = (822.0, 516.0);
+
+    fn the_desktop_takes_a_finger_that_stays_for_three_seconds(finger: &Finger) {
+        let app = &finger.app;
+        let wanted = Rc::new(Cell::new(0));
+        let count = wanted.clone();
+        app.on_open_desktop(move || count.set(count.get() + 1));
+        let seconds = |seconds: f32| finger.wait(Duration::from_secs_f32(seconds));
+        finger.open(Screen::Player);
+        finger.tap(964.0, 36.0);
+        for _ in 0..3 {
+            finger.swipe((500.0, 560.0), 400.0, 100);
+            seconds(3.0);
+        }
+
+        finger.touch(0, LEAVE, Started);
+        seconds(2.8);
+        finger.touch(0, LEAVE, Ended);
+        seconds(4.0);
+        assert_eq!(wanted.get(), 0, "too short");
+
+        // Off the button and back, with the finger down all the time.
+        for (x, y) in [(600.0, LEAVE.1), (LEAVE.0, 590.0), (LEAVE.0, 440.0)] {
+            finger.touch(0, LEAVE, Started);
+            seconds(1.0);
+            finger.touch(0, (x, y), Moved);
+            seconds(0.1);
+            finger.touch(0, LEAVE, Moved);
+            seconds(4.0);
+            finger.touch(0, LEAVE, Ended);
+            seconds(4.0);
+            assert_eq!(wanted.get(), 0, "slid off to {x} {y}");
+        }
+
+        // Another finger anywhere makes it start again.
+        for second in [(300.0, 200.0), (800.0, 520.0)] {
+            finger.touch(0, LEAVE, Started);
+            seconds(2.0);
+            finger.touch(1, second, Started);
+            seconds(4.0);
+            assert_eq!(wanted.get(), 0, "two fingers");
+            finger.touch(1, second, Ended);
+            seconds(2.0);
+            finger.touch(0, LEAVE, Ended);
+            seconds(4.0);
+            assert_eq!(wanted.get(), 0, "two fingers, one after the other");
+        }
+
+        finger.touch(0, LEAVE, Started);
+        seconds(3.3);
+        assert_eq!(wanted.get(), 1);
+        assert!(app.get_leaving());
+        // It doesn't happen twice, however long the finger stays.
+        seconds(7.0);
+        finger.touch(0, LEAVE, Ended);
+        finger.touch(0, LEAVE, Started);
+        seconds(4.0);
+        finger.touch(0, LEAVE, Ended);
+        assert_eq!(wanted.get(), 1);
+        app.set_leaving(false);
+    }
+
+    /// Counts how often a song is read.
+    struct Counted {
+        songs: VecModel<ListedSong>,
+        reads: Cell<usize>,
+    }
+
+    impl Model for Counted {
+        type Data = ListedSong;
+
+        fn row_count(&self) -> usize {
+            self.songs.row_count()
+        }
+
+        fn row_data(&self, row: usize) -> Option<ListedSong> {
+            self.reads.set(self.reads.get() + 1);
+            self.songs.row_data(row)
+        }
+
+        fn set_row_data(&self, row: usize, song: ListedSong) {
+            self.songs.set_row_data(row, song);
+        }
+
+        fn model_tracker(&self) -> &dyn ModelTracker {
+            self.songs.model_tracker()
+        }
+    }
+
+    fn a_long_list_reads_only_what_it_shows(finger: &Finger) {
+        let app = &finger.app;
+        let song = |n: usize| ListedSong {
+            key: n.to_string().into(),
+            title: format!("Song {n}").into(),
+            ..ListedSong::default()
+        };
+        let songs = Rc::new(Counted {
+            songs: (0..5000).map(song).collect::<Vec<_>>().into(),
+            reads: Cell::new(0),
+        });
+        let tapped = Rc::new(Cell::new(None));
+        let row = tapped.clone();
+        app.on_tap_listed_song(move |n| row.set(Some(n)));
+        finger.open(Screen::Liked);
+        app.set_listed_songs(songs.clone().into());
+        app.set_songs_listed(true);
+        finger.wait(MOMENT);
+        finger.tap(882.0, 196.0);
+        assert_eq!(tapped.take(), Some(0));
+        finger.wait(Duration::from_millis(1500));
+        assert!(songs.reads.get() < 200, "{} at first", songs.reads.get());
+
+        // Slowly and exactly, so that it is known which row is where.
+        let mut expected = 0;
+        for _ in 0..20 {
+            finger.touch(0, (300.0, 500.0), Started);
+            // The first 8 pixels only show that this isn't a tap.
+            for step in 1..=37 {
+                finger.wait(Duration::from_millis(10));
+                let up = (8.0 + 8.0 * (step - 1) as f32).min(8.0 + 288.0);
+                finger.touch(0, (300.0, 500.0 - up), Moved);
+            }
+            finger.wait(MOMENT);
+            finger.touch(0, (300.0, 204.0), Ended);
+            finger.wait(MOMENT);
+            expected += 3;
+            finger.tap(882.0, 196.0);
+            assert_eq!(tapped.take(), Some(expected));
+            finger.tap(882.0, 196.0 + 3.0 * 96.0);
+            assert_eq!(tapped.take(), Some(expected + 3));
+            finger.wait(Duration::from_millis(1500));
+        }
+        let before = songs.reads.get();
+        assert!(before < 2000, "{before} after 60 rows");
+        songs.set_row_data(expected as usize, song(1));
+        finger.wait(MOMENT);
+        let reads = songs.reads.get() - before;
+        assert!(reads <= 10, "{reads} for one change");
+    }
+
+    /// The button of the first song.
+    const FIRST: (f32, f32) = (882.0, 196.0);
+
+    fn a_song_stays_in_its_place_when_it_is_taken_off(finger: &Finger) {
+        let app = &finger.app;
+        let (controls, commands) = Controls::recorded();
+        start_lists(app, controls);
+        for (screen, tap) in [
+            (Screen::Liked, Tap::Liked),
+            (Screen::Disliked, Tap::Disliked),
+        ] {
+            finger.open(Screen::Settings);
+            finger.open(screen);
+            let songs = ["a", "b"].map(|name| Entry {
+                path: name.into(),
+                ..Entry::default()
+            });
+            // An answer for the other page comes too late.
+            let other = if tap == Tap::Liked {
+                Tap::Disliked
+            } else {
+                Tap::Liked
+            };
+            show(Event::Listed(other, Vec::new()))(app.clone_strong());
+            assert!(!app.get_songs_listed());
+            show(Event::Listed(tap, songs.to_vec()))(app.clone_strong());
+            finger.wait(MOMENT);
+            let first = || app.get_listed_songs().row_data(0).unwrap();
+            for off in [true, false, true] {
+                // However often it is tapped in a hurry, the next song isn't touched.
+                for _ in 0..4 {
+                    finger.tap(FIRST.0, FIRST.1);
+                    finger.wait(Duration::from_millis(200));
+                }
+                assert_eq!((first().key.as_str(), first().off), ("a", off));
+                finger.wait(Duration::from_secs(1));
+            }
+            assert!(!app.get_listed_songs().row_data(1).unwrap().off);
+            let put = |tap| format!("Put(\"a\", {tap:?})");
+            let expected = [
+                format!("Show({tap:?})"),
+                put(Tap::Neither),
+                put(tap),
+                put(Tap::Neither),
+            ];
+            let done: Vec<_> = commands.try_iter().map(|did| format!("{did:?}")).collect();
+            assert_eq!(done, expected);
+        }
+    }
+
+    fn scrolling_counts_as_using_a_page(finger: &Finger) {
+        let app = &finger.app;
+        let songs = vec![Entry::default(); 500];
+        finger.open(Screen::Settings);
+        finger.open(Screen::Liked);
+        show(Event::Listed(Tap::Liked, songs))(app.clone_strong());
+        for _ in 0..4 {
+            finger.wait(Duration::from_secs(80));
+            assert_eq!(app.get_screen(), Screen::Liked);
+            finger.swipe((300.0, 500.0), 200.0, 50);
+        }
+        finger.wait(Duration::from_secs(130));
+        assert_eq!(app.get_screen(), Screen::Player);
+        assert_eq!(app.get_listed_songs().row_count(), 0);
+    }
+
+    /// The whole way from the screen to the player and back.
+    fn the_lists_and_the_player_agree(finger: &Finger) {
+        let app = &finger.app;
+        let folder = Folder::new("main-lists");
+        let songs = ["a", "b", "c"].map(|name| {
+            folder.write(name, &Mp3::new().tags(name, "Ann", "").build());
+            Entry {
+                path: folder.path().join(name),
+                title: name.into(),
+                ..Entry::default()
+            }
+        });
+        let (save, changes) = mpsc::channel();
+        let weak = app.as_weak();
+        let show_event = move |event| {
+            let _ = weak.upgrade_in_event_loop(show(event));
+        };
+        let silent = |_| Err(io::Error::other("no speaker"));
+        let controls = player::start(silent, show_event, save.clone());
+        start_lists(app, controls.clone());
+        let buttons = controls.clone();
+        app.on_like(move |song| buttons.like(song.as_str().into()));
+        let buttons = controls.clone();
+        app.on_dislike(move |song| buttons.dislike(song.as_str().into()));
+        let buttons = controls.clone();
+        app.on_next(move || buttons.next());
+        finger.open(Screen::Player);
+        controls.songs(songs.to_vec());
+        finger.wait_until("song", |app| app.get_song_title() != "");
+        assert_eq!(app.get_liked_count(), "None");
+
+        let titles = |finger: &Finger, screen| {
+            finger.open(screen);
+            finger.wait_until("list", |app| app.get_songs_listed());
+            let songs = app.get_listed_songs();
+            songs.iter().map(|song| song.title).collect::<Vec<_>>()
+        };
+        // Like two songs, one after the other.
+        let first = app.get_song_title();
+        finger.tap(108.0, 532.0);
+        finger.wait_until("like", |app| app.get_liked_count() == "1 song");
+        finger.tap(892.0, 396.0);
+        finger.wait_until("next song", |app| app.get_song_title() != first);
+        let second = app.get_song_title();
+        finger.tap(108.0, 532.0);
+        finger.wait_until("like", |app| app.get_liked_count() == "2 songs");
+        let both = [second.clone(), first.clone()];
+        assert_eq!(titles(finger, Screen::Liked), both);
+
+        // Take off the one that is playing.
+        finger.wait(MOMENT);
+        finger.tap(FIRST.0, FIRST.1);
+        finger.wait_until("change", |app| app.get_liked_count() == "1 song");
+        assert!(!app.get_liked());
+        finger.open(Screen::Settings);
+        assert_eq!(titles(finger, Screen::Liked), std::slice::from_ref(&first));
+
+        // Dislike it on the player, and allow it again on the page.
+        finger.open(Screen::Player);
+        finger.tap(276.0, 532.0);
+        finger.wait_until("dislike", |app| app.get_disliked_count() == "1 song");
+        assert_eq!(titles(finger, Screen::Disliked), [second]);
+        finger.wait(MOMENT);
+        finger.tap(FIRST.0, FIRST.1);
+        finger.wait_until("change", |app| app.get_disliked_count() == "None");
+
+        // The desktop doesn't open, and the music isn't told anything.
+        while changes.try_recv().is_ok() {}
+        let (flushed, saved) = mpsc::channel();
+        let keeper = thread::spawn(move || {
+            let change = changes.recv().unwrap();
+            flushed.send(()).unwrap();
+            (change, changes.recv_timeout(Duration::from_millis(500)))
+        });
+        start_desktop(app, Desktop::new(save, saved), || {
+            Err(io::Error::other("refused"))
+        });
+        finger.open(Screen::Settings);
+        for _ in 0..3 {
+            finger.swipe((500.0, 560.0), 400.0, 100);
+            finger.wait(Duration::from_secs(3));
+        }
+        let song = app.get_song_title();
+        finger.touch(0, LEAVE, Started);
+        finger.wait(Duration::from_millis(3300));
+        assert!(app.get_leaving());
+        finger.touch(0, LEAVE, Ended);
+        finger.wait_until("refusal", |app| !app.get_leaving());
+        assert_eq!(app.get_leaving_message(), "The desktop can't be opened.");
+        assert!(app.get_playing());
+        assert_eq!(app.get_song_title(), song);
+        let (change, more) = keeper.join().unwrap();
+        assert_eq!(change, library::Change::Flush);
+        assert!(more.is_err());
     }
 }

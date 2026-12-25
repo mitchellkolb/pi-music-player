@@ -2,6 +2,7 @@
 //! ever waits for the SD card.
 
 use std::{
+    mem,
     path::PathBuf,
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
@@ -19,8 +20,12 @@ const LONGEST_RETRY: Duration = Duration::from_secs(4 * 60);
 pub enum News {
     Settings(Settings),
     Songs(Vec<Entry>),
+    /// How much room they take, in bytes.
+    Size(u64),
     /// Whether everything that was chosen is on the disk.
     Saved(bool),
+    /// `Change::Flush` has been dealt with, as well as everything before it.
+    Flushed,
 }
 
 /// Finds the songs, reports them, and then saves every change that comes in.
@@ -38,6 +43,8 @@ pub fn run(
     let mut unsaved = Vec::new();
     let mut retry = RETRY;
     let mut retry_at = None;
+    // Somebody waits for the next attempt.
+    let mut flush = false;
     loop {
         let trouble = !library.on_disk() || !unsaved.is_empty();
         if trouble || !found {
@@ -52,10 +59,19 @@ pub fn run(
             (None, None) => Duration::MAX,
         };
         match changes.recv_timeout(wait) {
+            Ok(Change::Flush) if trouble => {
+                retry_at = Some(Instant::now());
+                flush = true;
+            }
+            Ok(Change::Flush) => report(News::Flushed),
             Ok(change) => {
                 // Earlier ones that failed come first, so that the newest always wins.
                 unsaved.push(change);
                 save(&mut library, &mut unsaved, &mut report);
+                // There may be no other attempt that could answer.
+                if unsaved.is_empty() && mem::take(&mut flush) {
+                    report(News::Flushed);
+                }
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {
@@ -69,6 +85,9 @@ pub fn run(
                     if !was_on_disk {
                         if let Err(error) = library.reopen() {
                             eprintln!("library: still not on the disk: {error}");
+                            if mem::take(&mut flush) {
+                                report(News::Flushed);
+                            }
                             continue;
                         }
                         println!("library: on the disk again");
@@ -76,6 +95,9 @@ pub fn run(
                     }
                     if !unsaved.is_empty() {
                         save(&mut library, &mut unsaved, &mut report);
+                    }
+                    if mem::take(&mut flush) {
+                        report(News::Flushed);
                     }
                     if look {
                         found = find_songs(&mut library, &mut report) || found;
@@ -148,6 +170,10 @@ fn report_songs(library: &Library, report: &mut impl FnMut(News)) -> bool {
     });
     let found = !songs.is_empty();
     report(News::Songs(songs));
+    match library.size() {
+        Ok(size) => report(News::Size(size)),
+        Err(error) => eprintln!("library: {error}"),
+    }
     found
 }
 
@@ -298,13 +324,35 @@ mod tests {
         save.send(Change::Tap(song.path.clone(), Some(Tap::Liked)))
             .unwrap();
         assert!(!wait_for(&news, saved));
-        drop(other);
-        save.send(Change::Shuffle(false)).unwrap();
+        // Asking for another attempt gets an answer even if it fails.
+        let flushed = |news| matches!(news, News::Flushed).then_some(());
+        save.send(Change::Flush).unwrap();
+        wait_for(&news, flushed);
+        other.execute_batch("ROLLBACK").unwrap();
+        // Another change right behind it saves everything, and it still gets its answer.
+        save.send(Change::Flush).unwrap();
+        save.send(Change::Volume(Kind::Wired, 0.5)).unwrap();
         assert!(wait_for(&news, saved));
+        wait_for(&news, flushed);
+
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        save.send(Change::Tap(song.path.clone(), Some(Tap::Disliked)))
+            .unwrap();
+        assert!(!wait_for(&news, saved));
+        drop(other);
+        // Nobody has to wait for the next one, which would be much later.
+        let start = Instant::now();
+        save.send(Change::Flush).unwrap();
+        assert!(wait_for(&news, saved));
+        wait_for(&news, flushed);
+        assert!(start.elapsed() < Duration::from_secs(5));
         let count =
             Connection::open(&file)
                 .unwrap()
                 .query_row("SELECT count(*) FROM taps", [], |row| row.get::<_, i64>(0));
         assert_eq!(count, Ok(1));
+        // Without anything to save it is quick, too.
+        save.send(Change::Flush).unwrap();
+        wait_for(&news, flushed);
     }
 }

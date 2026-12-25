@@ -1,0 +1,10 @@
+// Lets the player open the desktop from Settings (Exit to desktop), and nothing else.
+// Install as root in /etc/polkit-1/rules.d. The Update button can't deliver this file.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "lightdm.service" &&
+        action.lookup("verb") == "start" &&
+        subject.user == "music" && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

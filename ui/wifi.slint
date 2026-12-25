@@ -1,4 +1,4 @@
-import { Theme, Button, Page } from "widgets.slint";
+import { Theme, Button, Page, Scroller } from "widgets.slint";
 
 /// What a tap on a network leads to.
 export enum NetworkTap { nothing, connect, password, confirm }
@@ -123,6 +123,7 @@ component LockIcon inherits Rectangle {
 component NetworkRow inherits Rectangle {
     in property <WifiNetwork> network;
     in property <bool> busy;
+    in property <bool> list-moving;
     callback open(WifiNetwork);
     callback forget(WifiNetwork);
 
@@ -134,6 +135,8 @@ component NetworkRow inherits Rectangle {
         width: root.network.ours ? 772px : 960px;
         height: 100%;
         fill: Theme.button;
+        in-list: true;
+        list-moving: root.list-moving;
         enabled: root.network.tap != NetworkTap.nothing && !root.busy;
         pressed => { self.pressed-key = root.network.key; }
         clicked => {
@@ -180,6 +183,8 @@ component NetworkRow inherits Rectangle {
         width: 176px;
         height: 100%;
         label: "Forget";
+        in-list: true;
+        list-moving: root.list-moving;
         enabled: !root.busy;
         pressed => { self.pressed-key = root.network.key; }
         clicked => {
@@ -257,32 +262,21 @@ export component WifiPage inherits Page {
         font-size: 24px;
     }
 
-    if root.available && root.on: list := Flickable {
-        x: 32px;
+    if root.available && root.on: list := Scroller {
         y: 184px;
-        width: 960px;
         height: 416px;
         content-height: root.networks.length * 96px;
 
         for network[n] in root.networks: NetworkRow {
-            x: 0;
+            x: 32px;
             y: n * 96px;
             width: 960px;
             height: 88px;
             network: network;
             busy: root.busy;
+            list-moving: list.moving;
             open(network) => { root.open(network); }
             forget(network) => { root.forget(network); }
-        }
-
-        // Shows that there is more. It moves with the list, so it has to move back.
-        if list.content-height > list.height: Rectangle {
-            x: 954px;
-            y: -list.content-y + (list.height - self.height) * (-list.content-y / (list.content-height - list.height));
-            width: 6px;
-            height: list.height * (list.height / list.content-height);
-            border-radius: 3px;
-            background: Theme.quiet;
         }
     }
 }

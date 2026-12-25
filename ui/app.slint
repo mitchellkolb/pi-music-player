@@ -1,13 +1,15 @@
-import { Theme, Button, Page, Row, Switch, Touches } from "widgets.slint";
+import { Theme, Button, HoldButton, Page, Row, Scroller, Switch, Touches } from "widgets.slint";
 import { PlayerScreen } from "player.slint";
 import { BluetoothPage, BluetoothSpeaker, SpeakerPage } from "speaker.slint";
 import { NetworkTap, QuestionPage, WifiNetwork, WifiPage } from "wifi.slint";
+import { ListedSong, SongsPage, StoragePage } from "library.slint";
 import { KeyboardLayer, KeyboardShift, PasswordPage, SpecialKey } from "keyboard.slint";
 
-export { BluetoothSpeaker, KeyboardLayer, KeyboardShift, NetworkTap, SpecialKey, WifiNetwork }
+export { BluetoothSpeaker, KeyboardLayer, KeyboardShift, ListedSong, NetworkTap, SpecialKey, WifiNetwork }
 
 export enum Screen {
-    player, settings, speaker, bluetooth, wifi, password, join-open, forget, update
+    player, settings, speaker, bluetooth, wifi, password, join-open, forget, liked, disliked,
+    storage, update
 }
 
 component SettingsList inherits Page {
@@ -15,53 +17,146 @@ component SettingsList inherits Page {
     in property <bool> shuffle;
     in property <string> output;
     in property <string> network;
+    in property <string> liked;
+    in property <string> disliked;
+    in property <string> free;
+    /// The desktop is opening.
+    in property <bool> leaving;
+    /// Why it didn't.
+    in property <string> leaving-message;
+    /// How far the list was scrolled.
+    in-out property <length> place;
     callback toggle-shuffle();
-    callback open-speaker();
-    callback open-wifi();
-    callback open-update();
+    callback open(Screen);
+    callback leave();
 
     title: "Settings";
 
-    Row {
-        y: 104px;
-        name: "Speaker";
-        value: root.output;
-        clicked => { root.open-speaker(); }
-    }
+    // The rows are high enough for the last one to be cut off, so that it is plain that there
+    // are more.
+    list := Scroller {
+        y: 72px;
+        height: 528px;
+        content-height: 952px;
 
-    Row {
-        y: 208px;
-        name: "Wi-Fi";
-        value: root.network;
-        clicked => { root.open-wifi(); }
-    }
+        init => { self.content-y = root.place; }
 
-    Row {
-        y: 312px;
-        name: "Shuffle";
-        clicked => { root.toggle-shuffle(); }
-
-        Text {
-            x: 740px;
-            width: 60px;
-            horizontal-alignment: right;
-            text: root.shuffle ? "On" : "Off";
-            color: Theme.quiet;
-            font-size: 24px;
+        Row {
+            y: 24px;
+            name: "Speaker";
+            value: root.output;
+            list-moving: list.moving;
+            clicked => { root.open(Screen.speaker); }
         }
 
-        Switch {
-            x: 832px;
-            on: root.shuffle;
+        Row {
+            y: 136px;
+            name: "Wi-Fi";
+            value: root.network;
+            list-moving: list.moving;
+            clicked => { root.open(Screen.wifi); }
+        }
+
+        Row {
+            y: 248px;
+            name: "Shuffle";
+            list-moving: list.moving;
+            clicked => { root.toggle-shuffle(); }
+
+            Text {
+                x: 740px;
+                width: 60px;
+                horizontal-alignment: right;
+                text: root.shuffle ? "On" : "Off";
+                color: Theme.quiet;
+                font-size: 24px;
+            }
+
+            Switch {
+                x: 832px;
+                on: root.shuffle;
+            }
+        }
+
+        Row {
+            y: 360px;
+            name: "Liked songs";
+            value: root.liked;
+            list-moving: list.moving;
+            clicked => { root.open(Screen.liked); }
+        }
+
+        Row {
+            y: 472px;
+            name: "Disliked songs";
+            value: root.disliked;
+            list-moving: list.moving;
+            clicked => { root.open(Screen.disliked); }
+        }
+
+        Row {
+            y: 584px;
+            name: "Storage";
+            value: root.free == "" ? "" : root.free + " free";
+            list-moving: list.moving;
+            clicked => { root.open(Screen.storage); }
+        }
+
+        Row {
+            y: 696px;
+            name: "Software update";
+            value: "Version " + root.version;
+            list-moving: list.moving;
+            clicked => { root.open(Screen.update); }
+        }
+
+        Rectangle {
+            x: 32px;
+            y: 808px;
+            width: 960px;
+            height: 120px;
+            border-radius: 12px;
+            background: Theme.bar;
+
+            Text {
+                x: 28px;
+                y: 14px;
+                height: 40px;
+                vertical-alignment: center;
+                text: "Exit to desktop";
+                color: Theme.text;
+                font-size: 28px;
+                font-weight: 600;
+            }
+
+            Text {
+                x: 28px;
+                y: 58px;
+                width: 580px;
+                height: 36px;
+                vertical-alignment: center;
+                overflow: elide;
+                text: root.leaving ? "The music stops and the desktop opens."
+                    : root.leaving-message != "" ? root.leaving-message
+                    : "To get the player back, restart the device.";
+                color: root.leaving || root.leaving-message == "" ? Theme.quiet : Theme.text;
+                font-size: 24px;
+            }
+
+            HoldButton {
+                x: 636px;
+                width: 308px;
+                height: 88px;
+                enabled: !root.leaving;
+                label: root.leaving ? "Opening…" : "Hold 3 seconds";
+                label-held: "Keep holding…";
+                held => { root.leave(); }
+            }
         }
     }
 
-    Row {
-        y: 416px;
-        name: "Software update";
-        value: "Version " + root.version;
-        clicked => { root.open-update(); }
-    }
+    property <length> scrolled: list.content-y;
+    changed scrolled => { root.place = root.scrolled; }
 }
 
 component UpdatePage inherits Page {
@@ -180,6 +275,30 @@ export component App inherits Window {
     callback disconnect-speaker(string);
     callback leave-bluetooth();
 
+    /// How many songs are on each list. Empty until that is known.
+    in property <string> liked-count;
+    in property <string> disliked-count;
+    in property <bool> has-music;
+    /// The page that is open lists these.
+    in property <[ListedSong]> listed-songs;
+    in property <bool> songs-listed;
+    callback list-songs(bool);
+    callback close-songs();
+    /// Takes a song off the list, or puts it back.
+    callback tap-listed-song(int);
+
+    in property <string> free-space;
+    in property <string> used-space;
+    in property <float> used-share;
+    in property <bool> nearly-full;
+    in property <string> songs-size;
+    in property <string> songs-count;
+    callback look-at-storage();
+
+    in-out property <bool> leaving;
+    in-out property <string> leaving-message;
+    callback open-desktop();
+
     /// Empty until the time is certain.
     in property <string> clock;
 
@@ -249,6 +368,7 @@ export component App inherits Window {
     }
 
     in-out property <Screen> screen: Screen.player;
+    property <length> settings-place;
 
     title: "Pi Music Player";
     preferred-width: 1024px;
@@ -287,7 +407,11 @@ export component App inherits Window {
         previous => { root.previous(); }
         play-pause => { root.play-pause(); }
         next => { root.next(); }
-        open-settings => { root.screen = Screen.settings; }
+        open-settings => {
+            root.settings-place = 0;
+            root.leaving-message = "";
+            root.screen = Screen.settings;
+        }
     }
 
     if root.screen == Screen.settings: SettingsList {
@@ -302,10 +426,46 @@ export component App inherits Window {
             root.shuffle = !root.shuffle;
             root.choose-shuffle(root.shuffle);
         }
+        liked: root.liked-count;
+        disliked: root.disliked-count;
+        free: root.free-space;
+        leaving: root.leaving;
+        leaving-message: root.leaving-message;
+        place <=> root.settings-place;
+        open(screen) => { root.screen = screen; }
+        leave => {
+            root.leaving = true;
+            root.open-desktop();
+        }
         back => { root.screen = Screen.player; }
-        open-speaker => { root.screen = Screen.speaker; }
-        open-wifi => { root.screen = Screen.wifi; }
-        open-update => { root.screen = Screen.update; }
+    }
+
+    if root.screen == Screen.liked || root.screen == Screen.disliked: SongsPage {
+        width: 100%;
+        height: 100%;
+        disliked: root.screen == Screen.disliked;
+        songs: root.listed-songs;
+        ready: root.songs-listed;
+        has-music: root.has-music;
+        count: self.disliked ? root.disliked-count : root.liked-count;
+        message: root.unsaved ? "Your choice can't be saved yet" : self.disliked ? "" : root.message;
+        tapped(n) => {
+            root.message = "";
+            root.tap-listed-song(n);
+        }
+        back => { root.screen = Screen.settings; }
+    }
+
+    if root.screen == Screen.storage: StoragePage {
+        width: 100%;
+        height: 100%;
+        free: root.free-space;
+        used: root.used-space;
+        share: root.used-share;
+        nearly-full: root.nearly-full;
+        songs: root.songs-count;
+        songs-size: root.songs-size;
+        back => { root.screen = Screen.settings; }
     }
 
     if root.screen == Screen.speaker: SpeakerPage {
@@ -451,6 +611,12 @@ export component App inherits Window {
         root.show-networks(root.screen == Screen.wifi);
         if root.screen != Screen.password { root.clear-password(); }
         if root.screen == Screen.settings || root.screen == Screen.player { root.clear-wifi-message(); }
+        if root.screen == Screen.settings || root.screen == Screen.storage { root.look-at-storage(); }
+        if root.screen == Screen.liked || root.screen == Screen.disliked {
+            root.list-songs(root.screen == Screen.disliked);
+        } else {
+            root.close-songs();
+        }
     }
     leave-settings := Timer {
         interval: root.password != "" ? 600s : 120s;

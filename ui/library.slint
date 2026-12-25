@@ -1,0 +1,258 @@
+import { Theme, Button, Page, Scroller } from "widgets.slint";
+
+export struct ListedSong {
+    /// The file of the song, which names it.
+    key: string,
+    title: string,
+    artist: string,
+    /// It was just taken off the list. It keeps its place until the page is closed, so that no
+    /// other song comes under the finger, and so that it can be put back.
+    off: bool,
+}
+
+component SongRow inherits Rectangle {
+    in property <ListedSong> song;
+    in property <bool> list-moving;
+    callback tapped();
+
+    /// A second tap right after the first one was not meant to undo it.
+    property <bool> resting;
+
+    border-radius: 12px;
+    background: Theme.bar;
+
+    // The same row is used for another song when the list scrolls.
+    property <string> key: root.song.key;
+    changed key => { root.resting = false; }
+
+    Text {
+        x: 24px;
+        y: 6px;
+        width: 700px;
+        height: 40px;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.song.title;
+        color: root.song.off ? Theme.quiet : Theme.text;
+        font-size: 28px;
+        font-weight: 600;
+    }
+
+    Text {
+        x: 24px;
+        y: 46px;
+        width: 700px;
+        height: 36px;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.song.artist;
+        color: root.song.off ? Theme.quiet : Theme.artist;
+        font-size: 24px;
+    }
+
+    Button {
+        x: 748px;
+        width: 204px;
+        height: 72px;
+        main: root.song.off;
+        in-list: true;
+        list-moving: root.list-moving;
+        enabled: !root.resting;
+        label: root.song.off ? "Put back" : "Take off";
+        clicked => {
+            root.resting = true;
+            root.tapped();
+        }
+    }
+
+    Timer {
+        interval: 1s;
+        running: root.resting;
+        triggered => { root.resting = false; }
+    }
+}
+
+/// The songs that are liked or disliked, the latest first.
+export component SongsPage inherits Page {
+    in property <bool> disliked;
+    in property <[ListedSong]> songs;
+    /// Whether it is known which songs belong here.
+    in property <bool> ready;
+    /// Whether there are any songs on the device.
+    in property <bool> has-music;
+    /// How many are on the list now.
+    in property <string> count;
+    /// Something that is more important now.
+    in property <string> message;
+    callback tapped(int);
+
+    title: root.disliked ? "Disliked songs" : "Liked songs";
+
+    Text {
+        x: 32px;
+        y: 72px;
+        width: 960px;
+        height: 80px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.message != "" ? root.message
+            : !root.ready || root.songs.length == 0 ? ""
+            : root.count == "None" ? "There are no songs left on this list."
+            : root.disliked ? root.count + " that won't play, newest first"
+            : root.count + ", newest first";
+        color: root.message != "" ? Theme.text : Theme.quiet;
+        font-size: 24px;
+    }
+
+    if root.ready && root.songs.length == 0: Text {
+        y: 236px;
+        width: 860px;
+        height: 120px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        text: !root.has-music ? "There is no music on this device."
+            : root.disliked ? "You have no disliked songs."
+            : "You have no liked songs. Tap Like while a song plays to add it.";
+        color: Theme.text;
+        font-size: 28px;
+    }
+
+    if root.ready: list := Scroller {
+        // Only as many rows as can be seen, and two more on each side. One that is far enough
+        // away on one side comes back on the other side with another song.
+        property <int> rows: 10;
+        property <int> first;
+        // Without this step in between, every row would be worked out again for every move.
+        property <length> place: self.content-y;
+        changed place => { self.first = max(0, floor(-self.place / 96px) - 2); }
+
+        y: 152px;
+        height: 448px;
+        content-height: root.songs.length * 96px;
+
+        for slot in min(list.rows, root.songs.length): SongRow {
+            property <int> n: list.first + mod(slot - mod(list.first, list.rows) + list.rows, list.rows);
+
+            x: 32px;
+            y: self.n * 96px;
+            width: 960px;
+            height: 88px;
+            visible: self.n < root.songs.length;
+            song: root.songs[self.n];
+            list-moving: list.moving;
+            tapped => { root.tapped(self.n); }
+        }
+    }
+}
+
+component Amount inherits Rectangle {
+    in property <string> name;
+    in property <string> amount;
+    in property <string> about;
+
+    width: 304px;
+    height: 176px;
+    border-radius: 12px;
+    background: Theme.bar;
+
+    Text {
+        y: 16px;
+        height: 40px;
+        vertical-alignment: center;
+        text: root.name;
+        color: Theme.quiet;
+        font-size: 24px;
+    }
+
+    Text {
+        y: 52px;
+        height: 68px;
+        vertical-alignment: center;
+        text: root.amount;
+        color: Theme.text;
+        font-size: 44px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 120px;
+        height: 40px;
+        vertical-alignment: center;
+        text: root.about;
+        color: Theme.artist;
+        font-size: 24px;
+    }
+}
+
+export component StoragePage inherits Page {
+    /// Empty if nobody can tell.
+    in property <string> free;
+    in property <string> used;
+    /// From 0 to 1.
+    in property <float> share;
+    in property <bool> nearly-full;
+    in property <string> songs;
+    in property <string> songs-size;
+
+    title: "Storage";
+
+    Amount {
+        x: 32px;
+        y: 104px;
+        name: "Free";
+        amount: root.free != "" ? root.free : "Unknown";
+    }
+
+    Amount {
+        x: 360px;
+        y: 104px;
+        name: "Used";
+        amount: root.used != "" ? root.used : "Unknown";
+    }
+
+    Amount {
+        x: 688px;
+        y: 104px;
+        name: "Songs";
+        amount: root.songs-size != "" ? root.songs-size : "Unknown";
+        about: root.songs;
+    }
+
+    if root.free != "": Rectangle {
+        y: 320px;
+        width: 960px;
+        height: 32px;
+        border-radius: 16px;
+        background: Theme.button;
+
+        Rectangle {
+            x: 0;
+            width: max(32px, parent.width * root.share);
+            border-radius: 16px;
+            background: Theme.main;
+        }
+    }
+
+    if root.nearly-full: Text {
+        y: 384px;
+        width: 860px;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        text: "The memory card is nearly full. New songs may not fit.";
+        color: Theme.text;
+        font-size: 28px;
+        font-weight: 600;
+    }
+
+    Text {
+        y: 516px;
+        width: 960px;
+        height: 32px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        text: "The songs are part of what is used. 1 GB is 1,000 MB, as on the label of a memory card.";
+        color: Theme.quiet;
+        font-size: 20px;
+    }
+}

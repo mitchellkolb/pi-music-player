@@ -1,4 +1,4 @@
-import { Theme, Button, Page, Switch } from "widgets.slint";
+import { Theme, Button, Page, Scroller, Switch } from "widgets.slint";
 
 export struct BluetoothSpeaker {
     path: string,
@@ -113,6 +113,7 @@ component SwitchButton inherits Button {
 
 component SpeakerRow inherits Rectangle {
     in property <BluetoothSpeaker> speaker;
+    in property <bool> list-moving;
     callback connect();
     callback disconnect();
 
@@ -145,6 +146,8 @@ component SpeakerRow inherits Rectangle {
         width: 240px;
         height: 72px;
         label: root.speaker.connected ? "Disconnect" : "Connect";
+        in-list: true;
+        list-moving: root.list-moving;
         enabled: !root.speaker.busy;
         clicked => {
             if root.speaker.connected { root.disconnect(); } else { root.connect(); }
@@ -236,31 +239,20 @@ export component BluetoothPage inherits Page {
         font-size: 24px;
     }
 
-    if root.on: list := Flickable {
-        x: 32px;
+    if root.on: list := Scroller {
         y: 284px;
-        width: 960px;
         height: 316px;
         content-height: root.speakers.length * 96px;
 
         for speaker[n] in root.speakers: SpeakerRow {
-            x: 0;
+            x: 32px;
             y: n * 96px;
             width: 960px;
             height: 88px;
             speaker: speaker;
+            list-moving: list.moving;
             connect => { root.connect(speaker.path); }
             disconnect => { root.disconnect(speaker.path); }
-        }
-
-        // Shows that there is more. It moves with the list, so it has to move back.
-        if list.content-height > list.height: Rectangle {
-            x: 954px;
-            y: -list.content-y + (list.height - self.height) * (-list.content-y / (list.content-height - list.height));
-            width: 6px;
-            height: list.height * (list.height / list.content-height);
-            border-radius: 3px;
-            background: Theme.quiet;
         }
     }
 }
