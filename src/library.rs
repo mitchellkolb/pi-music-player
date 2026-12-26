@@ -16,9 +16,11 @@ use std::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
 use crate::{
+    check::Look,
     chooser::Saved,
     favorites::Favorite,
     marks::{self, Synced, Wanted},
+    missing::{Missing, Outcome},
     playlist::{Entry, List, Tap},
     song::{self, Details},
     volume::{Kind, Levels},
@@ -32,6 +34,31 @@ const BATCH: usize = 20;
 /// at once can also be a mistake of the site.
 const MOST_DISLIKED: usize = 25;
 const REMOVE: &str = "remove disliked";
+
+/// When the site was last found to be slow or unwilling. Then nobody looks for liked songs that
+/// aren't here for so many seconds. After that only half as many are brought, until so many
+/// have arrived without trouble.
+const SLOW_SITE: &str = "slow site";
+const REST: i64 = 24 * 60 * 60;
+const CAREFUL: &str = "careful";
+const CAREFUL_SONGS: usize = 20;
+
+/// A song that seems to be damaged is looked at again after a day, before anything happens.
+const SECOND_LOOK: i64 = 24 * 60 * 60;
+/// Every song is looked at again after 120 days, because cards grow old.
+const NEXT_LOOK: i64 = 120 * 24 * 60 * 60;
+/// If more songs than this seem to be damaged, it is the card and not the songs. Then none is
+/// removed.
+const MOST_DAMAGED: i64 = 10;
+const CHECKS: &str = "
+    CREATE TABLE IF NOT EXISTS checks (
+        file TEXT PRIMARY KEY,             -- as in songs, and the next two as well
+        size INTEGER NOT NULL,
+        modified INTEGER NOT NULL,
+        checked INTEGER NOT NULL,          -- when somebody listened to it
+        damaged TEXT                       -- NULL if it is fine, otherwise the hash of what was
+                                           -- read, or empty if it couldn't be read
+    );";
 
 /// Changes to these must keep older versions of the player working, because an update can be
 /// rolled back after it has already opened the database. Add to them, don't rename or remove.
@@ -100,6 +127,14 @@ pub enum Change {
     Sync(Vec<Favorite>),
     /// A question as well: is there a dislike that the site should take back? Not one of these.
     Restorable(u64, Vec<String>),
+    /// Another question: which liked song that isn't here should be looked for?
+    Missing(u64),
+    /// What became of looking for the liked song with this id.
+    LookedFor(String, Outcome),
+    /// The site is slow or unwilling, so nobody looks for songs there for a day.
+    SlowSite,
+    /// What somebody who listened to this song has found.
+    Checked(PathBuf, Look),
     /// Nothing new, only a request to try again now what couldn't be saved so far.
     Flush,
 }
@@ -364,8 +399,26 @@ impl Library {
                     }
                     ("account", owner.clone())
                 }
-                Change::Flush | Change::Find(..) | Change::Sync(_) | Change::Restorable(..) => {
+                Change::Flush
+                | Change::Find(..)
+                | Change::Sync(_)
+                | Change::Restorable(..)
+                | Change::Missing(_)
+                | Change::Checked(..) => continue,
+                Change::LookedFor(id, outcome) => {
+                    marks::looked_for(&all, id, *outcome)?;
+                    if *outcome == Outcome::Saved {
+                        all.execute(
+                            "UPDATE settings SET value = max(value - 1, 0) WHERE name = ?",
+                            [CAREFUL],
+                        )?;
+                    }
                     continue;
+                }
+                Change::SlowSite => {
+                    let sql = "INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)";
+                    all.execute(sql, [CAREFUL, &CAREFUL_SONGS.to_string()])?;
+                    (SLOW_SITE, now().to_string())
                 }
                 Change::RemoveDisliked(on) => {
                     if *on {
@@ -440,6 +493,25 @@ impl Library {
         marks::restorable(&self.database, except)
     }
 
+    /// The liked song to look for on the site, if it is time for one.
+    pub fn missing(&self) -> rusqlite::Result<Option<Missing>> {
+        let number = |name| {
+            let sql = "SELECT CAST(value AS INTEGER) FROM settings WHERE name = ?";
+            let number = self.database.query_row(sql, [name], |row| row.get(0));
+            number.optional().map(Option::<i64>::unwrap_or_default)
+        };
+        // Without the disk nobody would remember what was tried.
+        if !self.on_disk || now() - number(SLOW_SITE)? < REST {
+            return Ok(None);
+        }
+        let mut song = marks::missing(&self.database)?;
+        if let Some(song) = &mut song {
+            song.path = self.folder.join(&song.path);
+            song.careful = number(CAREFUL)? > 0;
+        }
+        Ok(song)
+    }
+
     /// Takes over the likes and dislikes of the music site.
     pub fn sync(&mut self, favorites: Vec<Favorite>) -> rusqlite::Result<Synced> {
         let all = self.database.transaction()?;
@@ -486,20 +558,113 @@ impl Library {
         let Some((file, id)) = marks::next_to_leave(&self.database)? else {
             return Ok(false);
         };
-        let path = self.folder.join(&file);
+        self.remove(&file)?;
+        let change = self.database.transaction()?;
+        marks::has_left(&change, &file, &id)?;
+        change.commit()?;
+        Ok(true)
+    }
+}
+
+impl Library {
+    /// Takes one song off the disk. One that is gone already is fine as well.
+    fn remove(&self, file: &str) -> Result<(), Box<dyn Error>> {
+        let path = self.folder.join(file);
         if path.parent() != Some(&self.folder) || name_of(&path) != file {
             return Err("a name that leads out of the music folder".into());
         }
         // Only a file, whatever has this name.
         match fs::symlink_metadata(&path) {
-            Ok(about) if !about.is_file() => return Err(format!("{file} isn't a file").into()),
-            Ok(_) => fs::remove_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Ok(about) if !about.is_file() => Err(format!("{file} isn't a file").into()),
+            Ok(_) => Ok(fs::remove_file(&path)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
-        let change = self.database.transaction()?;
-        marks::has_left(&change, &file, &id)?;
-        change.commit()?;
+    }
+
+    /// The song to listen to next. New ones come first, then those that seemed to be damaged a
+    /// day ago, and then those that nobody has listened to for long.
+    pub fn next_to_check(&self) -> rusqlite::Result<Option<PathBuf>> {
+        self.next_to_check_at(now())
+    }
+
+    fn next_to_check_at(&self, now: i64) -> rusqlite::Result<Option<PathBuf>> {
+        // In memory, everything would begin again every time.
+        if !self.on_disk {
+            return Ok(None);
+        }
+        let sql = "SELECT songs.file FROM songs LEFT JOIN checks
+                   ON checks.file = songs.file AND checks.size = songs.size
+                       AND checks.modified = songs.modified
+                   WHERE NOT missing AND songs.file NOT IN (SELECT file FROM leaving)
+                       AND (checked IS NULL OR checked <= ?1 OR checked > ?3
+                           OR damaged IS NOT NULL AND checked <= ?2)
+                   ORDER BY checked IS NOT NULL, damaged IS NULL, checked, songs.file LIMIT 1";
+        let times = [now - NEXT_LOOK, now - SECOND_LOOK, now];
+        let file = self
+            .database
+            .query_row(sql, times, |row| row.get::<_, String>(0));
+        Ok(file.optional()?.map(|file| self.folder.join(file)))
+    }
+
+    /// Takes in what somebody has found who listened to a song. Returns whether it was removed.
+    /// Only a song that is damaged in exactly the same way after a day is.
+    pub fn checked(&mut self, path: &Path, look: &Look) -> Result<bool, Box<dyn Error>> {
+        self.checked_at(path, look, now())
+    }
+
+    fn checked_at(&mut self, path: &Path, look: &Look, now: i64) -> Result<bool, Box<dyn Error>> {
+        if !self.on_disk {
+            return Ok(false);
+        }
+        let file = name_of(path);
+        let sql = "SELECT size, modified FROM songs WHERE file = ? AND NOT missing";
+        let known: Option<(i64, i64)> = self
+            .database
+            .query_row(sql, [&file], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let there =
+            fs::symlink_metadata(self.folder.join(&file)).and_then(|about| about_file(&about));
+        // Nothing is known about a file that was changed or removed in the meantime.
+        let Some((size, modified)) = known.filter(|known| there.is_ok_and(|now| now == *known))
+        else {
+            return Ok(false);
+        };
+        let damaged = match look {
+            Look::Fine => None,
+            Look::Unreadable => Some(""),
+            Look::Damaged(hash) => Some(hash.as_str()),
+        };
+        let sql = "SELECT count(*) FROM checks WHERE file = ? AND size = ? AND modified = ?
+                   AND damaged = ? AND damaged <> '' AND checked <= ?";
+        let before = params![file, size, modified, damaged, now - SECOND_LOOK];
+        let is_certain = self
+            .database
+            .query_row(sql, before, |row| row.get::<_, i64>(0))?
+            > 0;
+        self.database.execute(
+            "INSERT OR REPLACE INTO checks (file, size, modified, checked, damaged)
+             VALUES (?, ?, ?, ?, ?)",
+            params![file, size, modified, now, damaged],
+        )?;
+        if !is_certain {
+            if damaged.is_some() {
+                println!("library: a song seems to be damaged, so it is looked at again tomorrow");
+            }
+            return Ok(false);
+        }
+        let sql = "SELECT count(*) FROM checks JOIN songs USING (file)
+                   WHERE damaged IS NOT NULL AND NOT missing";
+        let all: i64 = self.database.query_row(sql, [], |row| row.get(0))?;
+        if all > MOST_DAMAGED {
+            println!("library: {all} songs seem to be damaged, so it may be the card. All stay");
+            return Ok(false);
+        }
+        self.remove(&file)?;
+        marks::is_lost(&self.database, &file)?;
+        self.database
+            .execute("DELETE FROM checks WHERE file = ?", [&file])?;
+        println!("library: a damaged song is removed: {file}");
         Ok(true)
     }
 }
@@ -547,6 +712,11 @@ fn add_song(
         "INSERT OR REPLACE INTO songs (file, size, modified, title, artist, album)
          VALUES (?, ?, ?, ?, ?, ?)",
         params![name, size, modified, song.title, song.artist, album],
+    )?;
+    // Somebody listened to all of it before it was saved.
+    database.execute(
+        "INSERT OR REPLACE INTO checks (file, size, modified, checked) VALUES (?, ?, ?, ?)",
+        params![name, size, modified, now()],
     )?;
     marks::welcome(database, song, &name)
 }
@@ -610,7 +780,7 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let upgrade = database.transaction()?;
     let had_choices = upgrade.table_exists(None, "taps")?;
     upgrade.execute_batch(&format!(
-        "CREATE TABLE IF NOT EXISTS {SONGS} {CHOICES} {}",
+        "CREATE TABLE IF NOT EXISTS {SONGS} {CHOICES} {CHECKS} {}",
         marks::TABLES
     ))?;
     let damaged = beside(path, ".damaged");
@@ -801,6 +971,182 @@ mod tests {
 
     fn row(file: &str, title: &str, artist: &str, album: &str) -> (String, String, String, String) {
         (file.into(), title.into(), artist.into(), album.into())
+    }
+
+    const DAY: i64 = 24 * 60 * 60;
+
+    /// A folder with so many songs, and a library that knows them.
+    fn songs(name: &str, count: usize) -> (Folder, Library) {
+        let folder = Folder::new(name);
+        for n in 0..count {
+            let song = Mp3::new().tags(&format!("S{n:02}"), "Ann", "").build();
+            folder.write(&format!("{n:02}.mp3"), &song);
+        }
+        let mut library = open(&folder);
+        library.refresh().unwrap();
+        while library.read_details().unwrap() > 0 {}
+        (folder, library)
+    }
+
+    fn damaged(hash: &str) -> Look {
+        Look::Damaged(hash.into())
+    }
+
+    #[test]
+    fn only_a_song_that_is_damaged_on_two_days_is_removed() {
+        let (folder, mut library) = songs("check-twice", 3);
+        let path = |n: usize| folder.path().join(format!("{n:02}.mp3"));
+        let start = 1_800_000_000;
+        // Every song gets its turn, and then nothing happens for a day.
+        for n in 0..3 {
+            assert_eq!(library.next_to_check_at(start).unwrap(), Some(path(n)));
+            let look = [damaged("a"), Look::Unreadable, Look::Fine][n].clone();
+            assert!(!library.checked_at(&path(n), &look, start).unwrap());
+        }
+        assert_eq!(library.next_to_check_at(start + DAY - 1).unwrap(), None);
+        // Too early, it says nothing.
+        assert!(
+            !library
+                .checked_at(&path(0), &damaged("a"), start + 60)
+                .unwrap()
+        );
+        // The card gives something else than before, so nobody can trust it.
+        let mut now = start + 60 + DAY;
+        for hash in ["b", "c"] {
+            assert!(!library.checked_at(&path(0), &damaged(hash), now).unwrap());
+            now += DAY;
+        }
+        for look in [Look::Unreadable, damaged("c"), Look::Fine, damaged("c")] {
+            assert!(
+                !library.checked_at(&path(0), &look, now).unwrap(),
+                "{look:?}"
+            );
+            now += DAY;
+        }
+        // One that can't be read never leaves, however often that happens.
+        for _ in 0..5 {
+            assert!(
+                !library
+                    .checked_at(&path(1), &Look::Unreadable, now)
+                    .unwrap()
+            );
+            now += DAY;
+        }
+        // Another file with this name starts afresh.
+        folder.write("00.mp3", &Mp3::new().tags("Other", "Bob", "").build());
+        assert!(!library.checked_at(&path(0), &damaged("c"), now).unwrap());
+        library.refresh().unwrap();
+        while library.read_details().unwrap() > 0 {}
+        assert_eq!(library.next_to_check_at(now).unwrap(), Some(path(0)));
+        assert!(!library.checked_at(&path(0), &damaged("c"), now).unwrap());
+        assert!(path(0).exists());
+        assert!(
+            library
+                .checked_at(&path(0), &damaged("c"), now + DAY)
+                .unwrap()
+        );
+        assert!(!path(0).exists() && path(1).exists() && path(2).exists());
+        assert_eq!(rows(&library).len(), 2);
+        // It is gone, so there is nothing more to do, and nothing goes wrong.
+        assert!(
+            !library
+                .checked_at(&path(0), &damaged("c"), now + 2 * DAY)
+                .unwrap()
+        );
+        // A song that is fine is looked at again much later.
+        library.checked_at(&path(1), &Look::Fine, now).unwrap();
+        library.checked_at(&path(2), &Look::Fine, now + 1).unwrap();
+        assert_eq!(library.next_to_check_at(now + NEXT_LOOK - 1).unwrap(), None);
+        assert_eq!(
+            library.next_to_check_at(now + NEXT_LOOK).unwrap(),
+            Some(path(1))
+        );
+    }
+
+    #[test]
+    fn a_song_that_was_just_saved_is_not_checked_again() {
+        let (folder, mut library) = songs("check-new", 1);
+        let new = Wanted {
+            id: "7".into(),
+            title: "New".into(),
+            artist: "Ann".into(),
+        };
+        folder.write("new.mp3", &Mp3::new().tags("New", "Ann", "").build());
+        let path = folder.path().join("new.mp3");
+        let change = Change::NewSong(new, String::new(), path);
+        library.save(&[change]).unwrap();
+        let old = folder.path().join("00.mp3");
+        assert_eq!(library.next_to_check().unwrap(), Some(old.clone()));
+        library.checked(&old, &Look::Fine).unwrap();
+        assert_eq!(library.next_to_check().unwrap(), None);
+    }
+
+    #[test]
+    fn many_damaged_songs_at_once_all_stay() {
+        let count = MOST_DAMAGED as usize + 1;
+        let (folder, mut library) = songs("check-many", count);
+        let path = |n: usize| folder.path().join(format!("{n:02}.mp3"));
+        let start = 1_800_000_000;
+        for day in 0..4 {
+            for n in 0..count {
+                let now = start + day * DAY;
+                assert!(!library.checked_at(&path(n), &damaged("a"), now).unwrap());
+            }
+        }
+        assert!((0..count).all(|n| path(n).exists()));
+        // If one of them turns out to be fine, the others are few enough.
+        let now = start + 4 * DAY;
+        library.checked_at(&path(0), &Look::Fine, now).unwrap();
+        assert!(library.checked_at(&path(1), &damaged("a"), now).unwrap());
+        assert!(path(0).exists() && !path(1).exists());
+    }
+
+    #[test]
+    fn a_liked_song_that_was_damaged_is_looked_for_on_the_site() {
+        let (folder, mut library) = songs("check-liked", 2);
+        let path = folder.path().join("01.mp3");
+        let liked = Favorite {
+            id: Some("7".into()),
+            title: "S01".into(),
+            artist: "Ann".into(),
+            album: "First".into(),
+            tap: Tap::Liked,
+        };
+        library.sync(vec![liked]).unwrap();
+        assert_eq!(library.missing().unwrap(), None);
+        let start = 1_800_000_000;
+        library.checked_at(&path, &damaged("a"), start).unwrap();
+        assert!(
+            library
+                .checked_at(&path, &damaged("a"), start + DAY)
+                .unwrap()
+        );
+        let missing = library.missing().unwrap().unwrap();
+        assert_eq!((missing.song.id.as_str(), missing.tries), ("7", 0));
+        assert!(!missing.careful);
+
+        // After trouble with the site, there is a day of rest, and then half the pace.
+        library.save(&[Change::SlowSite]).unwrap();
+        assert_eq!(library.missing().unwrap(), None);
+        let earlier = |library: &Library| {
+            let sql = "UPDATE settings SET value = value - ? WHERE name = ?";
+            let change = params![REST, SLOW_SITE];
+            assert_eq!(library.database.execute(sql, change).unwrap(), 1);
+        };
+        earlier(&library);
+        for _ in 0..CAREFUL_SONGS {
+            assert!(library.missing().unwrap().unwrap().careful);
+            let saved = Change::LookedFor("7".into(), Outcome::Saved);
+            library.save(&[saved]).unwrap();
+        }
+        assert!(!library.missing().unwrap().unwrap().careful);
+        // It outlasts a restart.
+        library.save(&[Change::SlowSite]).unwrap();
+        drop(library);
+        let library = open(&folder);
+        assert_eq!(library.missing().unwrap(), None);
+        earlier(&library);
+        assert!(library.missing().unwrap().unwrap().careful);
     }
 
     #[test]

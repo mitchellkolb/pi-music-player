@@ -96,17 +96,13 @@ fn check(song: &New) -> io::Result<()> {
     if !song.stream.is_whole() {
         return bad("it isn't complete");
     }
-    let (mut decoded, _) = Song::from_stream(song.stream)?;
-    let mut samples = 0;
-    while let Some(piece) = decoded.read() {
-        samples += piece.len();
-    }
-    // Always two channels, see `song`.
-    let seconds = samples as f64 / 2.0 / f64::from(decoded.rate);
-    if decoded.damaged > MOST_DAMAGED {
+    let heard = Song::from_stream(song.stream)?.0.listen();
+    let seconds = heard.seconds;
+    if heard.damaged > MOST_DAMAGED {
         return bad("it is damaged");
     }
-    if samples == 0 || seconds < 0.95 * song.seconds - 2.0 {
+    // Otherwise it would be removed again by the check of all songs.
+    if !heard.is_whole() || seconds < 0.95 * song.seconds - 2.0 {
         return bad("it is too short");
     }
     if song.seconds > 0.0 && seconds > 1.05 * song.seconds + 5.0 {

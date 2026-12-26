@@ -311,7 +311,11 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>, port: u16) -> std::io::Res
             // The name has to come back exactly as it was given.
             let number = query.strip_prefix("name=s%2F");
             let number = number.and_then(|rest| rest.strip_suffix(".mp3&amp;x"));
-            let target = format!("http://localhost:{port}/files/{}", number.unwrap_or("none"));
+            // Other files are only known to those who can guess their names.
+            let guess = query.strip_prefix("name=");
+            let guess = guess.filter(|name| now.sounds.contains_key(*name));
+            let name = number.or(guess).unwrap_or("none");
+            let target = format!("http://localhost:{port}/files/{name}");
             redirect(&mut stream, "302 Found", &target, "", "")
         }
         ("GET", "/do/started.php" | "/do/like.php" | "/do/dislike.php" | "/do/alive.php") => {

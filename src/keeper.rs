@@ -11,12 +11,19 @@ use std::{
 use crate::{
     library::{Change, Dislikes, Library, Settings},
     marks::{Found, Synced, Wanted},
+    missing::Missing,
     playlist::Entry,
 };
 
 const RETRY: Duration = Duration::from_secs(15);
 /// A disk that keeps failing is tried less and less often.
 const LONGEST_RETRY: Duration = Duration::from_secs(4 * 60);
+/// When somebody begins to look for damaged songs, and how long the pause after each one is.
+/// Three thousand songs take about ten days, and then there is nothing to do for months.
+const FIRST_CHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 * 60 });
+const NEXT_CHECK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5 * 60_000 });
+/// How long to wait if there is nothing to look at.
+const LATER_CHECK: Duration = Duration::from_secs(60 * 60);
 
 pub enum News {
     Settings(Settings),
@@ -26,10 +33,14 @@ pub enum News {
     Found(u64, Vec<Found>),
     /// The answer to `Change::Restorable`, with its number.
     Restorable(u64, Option<Wanted>),
+    /// The answer to `Change::Missing`, with its number.
+    Missing(u64, Option<Missing>),
     /// How much room they take, in bytes.
     Size(u64),
     /// The disliked songs that are still here.
     Dislikes(Dislikes),
+    /// Somebody should listen to this song and answer with `Change::Checked`.
+    Check(PathBuf),
     /// Whether everything that was chosen is on the disk.
     Saved(bool),
     /// `Change::Flush` has been dealt with, as well as everything before it.
@@ -51,6 +62,8 @@ pub fn run(
     // Disliked songs are removed one by one, because everything else comes first.
     let mut removing = true;
     let mut removed = 0;
+    // When to look at the next song. `None` while somebody does.
+    let mut check_at = Some(Instant::now() + FIRST_CHECK);
     let mut unsaved = Vec::new();
     let mut retry = RETRY;
     let mut retry_at = None;
@@ -92,7 +105,10 @@ pub fn run(
             (Some(_), _) => Duration::ZERO,
             (None, _) if removing && !trouble => Duration::ZERO,
             (None, Some(at)) => at.saturating_duration_since(Instant::now()),
-            (None, None) => Duration::MAX,
+            (None, None) => match check_at {
+                Some(at) => at.saturating_duration_since(Instant::now()),
+                None => Duration::MAX,
+            },
         };
         match changes.recv_timeout(wait) {
             Ok(Change::Flush) if trouble => {
@@ -100,11 +116,26 @@ pub fn run(
                 flush = true;
             }
             Ok(Change::Flush) => report(News::Flushed),
-            Ok(question @ (Change::Find(..) | Change::Sync(_) | Change::Restorable(..))) => {
+            Ok(
+                question @ (Change::Find(..)
+                | Change::Sync(_)
+                | Change::Restorable(..)
+                | Change::Missing(_)),
+            ) => {
                 // Only the latest one of a kind matters.
                 let kind = mem::discriminant(&question);
                 questions.retain(|other| mem::discriminant(other) != kind);
                 questions.push(question);
+            }
+            Ok(Change::Checked(path, look)) => {
+                check_at = Some(Instant::now() + NEXT_CHECK);
+                match library.checked(&path, &look) {
+                    Ok(true) => {
+                        report_songs(&library, taps, &mut report);
+                    }
+                    Ok(false) => {}
+                    Err(error) => eprintln!("library: a damaged song can't be removed: {error}"),
+                }
             }
             Ok(change) => {
                 if matches!(change, Change::Account(_)) {
@@ -185,6 +216,18 @@ pub fn run(
                         removed = 0;
                         report_songs(&library, taps, &mut report);
                     }
+                } else if !trouble && check_at.is_some_and(|at| at <= Instant::now()) {
+                    check_at = match library.next_to_check() {
+                        Ok(Some(path)) => {
+                            report(News::Check(path));
+                            None
+                        }
+                        Ok(None) => Some(Instant::now() + LATER_CHECK),
+                        Err(error) => {
+                            eprintln!("library: {error}");
+                            Some(Instant::now() + LATER_CHECK)
+                        }
+                    };
                 }
             }
         }
@@ -206,6 +249,13 @@ fn answer(library: &mut Library, question: Change, taps: u64, report: &mut impl 
                 None
             });
             report(News::Restorable(number, song));
+        }
+        Change::Missing(number) => {
+            let song = library.missing().unwrap_or_else(|error| {
+                eprintln!("library: {error}");
+                None
+            });
+            report(News::Missing(number, song));
         }
         Change::Sync(favorites) => match library.sync(favorites) {
             Ok(Synced::Done {
@@ -440,6 +490,7 @@ mod tests {
             id: Some(n.to_string()),
             title: format!("S{n}"),
             artist: "X".into(),
+            album: String::new(),
             tap: Tap::Liked,
         });
         Change::Sync(songs.collect())
@@ -578,11 +629,85 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_damaged_song_disappears_while_the_player_runs() {
+        let folder = Folder::new("keeper-check");
+        for name in ["good", "bad"] {
+            let song = Mp3::new().tags(name, "Ann", "").build();
+            folder.write(&format!("{name}.mp3"), &song);
+        }
+        let (save, news) = start(folder.path());
+        let listener = crate::check::start(save.clone());
+        let run = |news: &Receiver<News>, listener: &Sender<PathBuf>, enough: usize| {
+            let mut looks = 0;
+            let mut songs = Vec::new();
+            while looks < enough {
+                match news.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    News::Check(path) => {
+                        listener.send(path).unwrap();
+                        looks += 1;
+                    }
+                    News::Songs(list, _) => songs = list,
+                    _ => {}
+                }
+            }
+            songs
+        };
+        assert_eq!(run(&news, &listener, 2).len(), 2);
+        // Then one of them is cut off, and nobody finds that out before the next start.
+        let database = folder.path().join("library.db");
+        let checks = || {
+            let database = Connection::open(&database).unwrap();
+            let sql = "SELECT count(*), count(damaged) FROM checks";
+            let count = database.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)));
+            count.unwrap_or((0, 0))
+        };
+        let begin = Instant::now();
+        while checks() != (2, 0) {
+            assert!(begin.elapsed() < Duration::from_secs(10), "{:?}", checks());
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop((save, news, listener));
+
+        folder.write("bad.mp3", b"nothing");
+        let (save, news) = start(folder.path());
+        let listener = crate::check::start(save.clone());
+        run(&news, &listener, 1);
+        let begin = Instant::now();
+        while checks() != (2, 1) {
+            assert!(begin.elapsed() < Duration::from_secs(10), "{:?}", checks());
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop((save, news, listener));
+        assert!(folder.path().join("bad.mp3").exists());
+
+        // A day passes.
+        let sql = "UPDATE checks SET checked = checked - 86400";
+        Connection::open(&database)
+            .unwrap()
+            .execute(sql, [])
+            .unwrap();
+        let (save, news) = start(folder.path());
+        let listener = crate::check::start(save.clone());
+        run(&news, &listener, 1);
+        loop {
+            if let News::Songs(songs, _) = news.recv_timeout(Duration::from_secs(10)).unwrap() {
+                let here: Vec<_> = songs.iter().map(|song| song.title.as_str()).collect();
+                assert_eq!(here, ["good"]);
+                break;
+            }
+        }
+        assert!(!folder.path().join("bad.mp3").exists());
+        assert!(folder.path().join("good.mp3").exists());
+        drop(save);
+    }
+
     fn disliked(songs: std::ops::Range<usize>) -> Change {
         let songs = songs.map(|n| Favorite {
             id: Some(n.to_string()),
             title: format!("S{n:03}"),
             artist: "X".into(),
+            album: String::new(),
             tap: Tap::Disliked,
         });
         Change::Sync(songs.collect())

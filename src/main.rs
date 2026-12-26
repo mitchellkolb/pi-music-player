@@ -1,6 +1,7 @@
 mod account;
 mod audio;
 mod bluetooth;
+mod check;
 mod chooser;
 mod clock;
 mod desktop;
@@ -13,6 +14,7 @@ mod keyboard;
 mod library;
 mod line;
 mod marks;
+mod missing;
 mod network;
 mod online;
 mod player;
@@ -250,6 +252,7 @@ fn start_music(app: &App, keyboard: &Rc<RefCell<Keyboard>>) {
         let _ = keep.send(library::Change::RemoveDisliked(on));
     });
     app.on_look_at_storage(move || storage.look());
+    let listener = check::start(save.clone());
     let weak = app.as_weak();
     thread::spawn(move || {
         let report = |news| match news {
@@ -266,6 +269,10 @@ fn start_music(app: &App, keyboard: &Rc<RefCell<Keyboard>>) {
             }
             News::Found(number, songs) => site.found(number, songs),
             News::Restorable(number, song) => site.restorable(number, song),
+            News::Missing(number, song) => site.missing(number, song),
+            News::Check(path) => {
+                let _ = listener.send(path);
+            }
             News::Songs(songs, taps) => {
                 let count = songs.iter().filter(|song| !song.gone).count();
                 let count = storage::songs(count);

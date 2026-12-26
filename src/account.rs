@@ -14,10 +14,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::site::About;
+use crate::{missing::Rules, site::About};
 
 /// Put there by hand.
 const SITE: &str = "site.json";
+/// How to find the files of liked songs. It is needed for nothing else.
+const MISSING: &str = "missing.json";
 const ORIGINAL: &str = "online.env";
 /// Typed on the screen. It wins over the file.
 const ENTERED: &str = "account.json";
@@ -130,9 +132,15 @@ impl Private {
     /// How the site is used. `None` without a description, or with one that is no good.
     pub fn site(&self) -> Option<About> {
         let text = fs::read_to_string(self.0.join(SITE)).ok()?;
-        About::read(&text)
+        let mut about = About::read(&text)
             .inspect_err(|error| println!("online: the site description is no good: {error}"))
-            .ok()
+            .ok()?;
+        if let Ok(text) = fs::read_to_string(self.0.join(MISSING)) {
+            about.missing = Rules::read(&text)
+                .inspect_err(|error| println!("online: {MISSING} is no good: {error}"))
+                .ok();
+        }
+        Some(about)
     }
 
     pub fn has_original(&self) -> bool {

@@ -26,6 +26,7 @@ use ureq::{
 use crate::{
     account::Login,
     favorites::{Favorite, Unread},
+    missing::{Missing, Rules},
     playlist::Tap,
     song::Details,
     stream::{self, End, Stream},
@@ -88,6 +89,10 @@ pub struct About {
     worked: String,
     song: Fields,
     favorites: FavoritesPage,
+    /// How the files of songs are named that the site doesn't offer. From a file of its own,
+    /// because older versions of this app refuse a description with anything new in it.
+    #[serde(skip)]
+    pub missing: Option<Rules>,
 }
 
 #[derive(Deserialize)]
@@ -385,6 +390,24 @@ impl Offer {
         self.artwork.is_some()
     }
 
+    /// A liked song that the site didn't offer. This is only a guess at the name of its file.
+    fn guess(missing: &Missing, file: String) -> Self {
+        let details = Details {
+            title: missing.song.title.clone(),
+            artist: missing.song.artist.clone(),
+            album: missing.album.clone(),
+        };
+        Self {
+            id: missing.song.id.clone(),
+            written: details.clone(),
+            details,
+            seconds: 0.0,
+            liked: AtomicBool::new(true),
+            file,
+            artwork: None,
+        }
+    }
+
     #[cfg(test)]
     pub fn test(id: &str, title: &str, artist: &str, liked: bool) -> Arc<Self> {
         let details = Details {
@@ -628,6 +651,27 @@ impl Client {
         result
     }
 
+    /// Downloads a liked song that the site didn't offer. Only one name is tried, and only
+    /// once. `None` if there is no name left.
+    pub fn missing(
+        &self,
+        missing: &Missing,
+        stream: &Stream,
+    ) -> Result<Option<Arc<Offer>>, Trouble> {
+        let rules = self.about.missing.as_ref().ok_or(Trouble::Unwanted)?;
+        let Some(file) = rules.names(missing).into_iter().nth(missing.tries) else {
+            return Ok(None);
+        };
+        let offer = Offer::guess(missing, file);
+        let request = self.about.requests.audio.replace("{file}", &offer.file);
+        let result = self.audio_once(&request, stream);
+        stream.finish(match result {
+            Ok(()) => End::Whole,
+            Err(_) => End::Broken,
+        });
+        result.map(|()| Some(Arc::new(offer)))
+    }
+
     fn audio_once(&self, request: &str, stream: &Stream) -> Result<(), Trouble> {
         let mut answer = self.follow(self.site(request), SONG)?;
         let kind = answer.body().mime_type().unwrap_or_default().to_owned();
@@ -721,7 +765,13 @@ impl Client {
         self.expect_ok(&address, &answer)?;
         let expected = answer.body().content_length();
         let mut body = answer.into_body().into_reader();
-        let mut list = Unread::new(about.parts.clone());
+        let mut list = Unread::new(
+            about.parts.clone(),
+            self.about
+                .missing
+                .as_ref()
+                .map(|rules| rules.album_in_link.clone()),
+        );
         let mut buffer = vec![0; 16 * 1024];
         let mut received = 0;
         loop {
@@ -1044,7 +1094,7 @@ fn hidden_field(page: &str, name: &str) -> Option<String> {
     None
 }
 
-fn attribute(tag: &str, name: &str) -> Option<String> {
+pub fn attribute(tag: &str, name: &str) -> Option<String> {
     let mut rest = tag;
     loop {
         let (before, after) = rest.split_once('=')?;
@@ -1215,6 +1265,7 @@ mod tests {
             id: Some("5".into()),
             title: "Rain".into(),
             artist: "Ann".into(),
+            album: String::new(),
             tap: Tap::Liked,
         };
         assert_eq!(client.favorites(), Ok(vec![rain]));

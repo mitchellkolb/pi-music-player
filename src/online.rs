@@ -19,6 +19,7 @@ use crate::{
     account::{Attempts, Login, Private},
     library::Change,
     marks::{Found, Wanted},
+    missing::Missing,
     player::{Controls, FromSite, Save, Say},
     relay::{self, Do, Event, Relay, State, Talk},
     shelf,
@@ -65,6 +66,7 @@ enum Message {
     Say(Say),
     Found(u64, Vec<Found>),
     Restorable(u64, Option<Wanted>),
+    Missing(u64, Option<Missing>),
     /// From one of the threads here. The number says for which login it was working.
     Done(u64, Event),
     Saved(Arc<Offer>, bool),
@@ -91,6 +93,10 @@ impl Online {
 
     pub fn restorable(&self, number: u64, song: Option<Wanted>) {
         self.send(Message::Restorable(number, song));
+    }
+
+    pub fn missing(&self, number: u64, song: Option<Missing>) {
+        self.send(Message::Missing(number, song));
     }
 
     fn send(&self, message: Message) {
@@ -157,6 +163,8 @@ struct Lanes {
     talk: Sender<Job<(Talk, Login)>>,
     sound: Sender<Job<(Arc<Offer>, Arc<Stream>)>>,
     pictures: Sender<Job<Arc<Offer>>>,
+    /// Liked songs that aren't here yet.
+    looks: Sender<Job<(Missing, Arc<Stream>)>>,
     /// Reads the page with the favorites, or takes back this dislike there.
     favorites: Sender<Job<Option<Wanted>>>,
     shelf: Sender<Shelf>,
@@ -188,6 +196,24 @@ impl Lanes {
             let (offer, stream) = job.work;
             let result = job.client.audio(&offer, &stream);
             fetched(job.number, Event::Fetched(offer, result));
+        });
+        let looked = done(online);
+        let shelf_too = online.clone();
+        let looks = lane(move |job: Job<(Missing, Arc<Stream>)>| {
+            let (missing, stream) = job.work;
+            let path = missing.path.clone();
+            let result = job.client.missing(&missing, &stream);
+            let found = result.as_ref().ok().cloned().flatten();
+            looked(job.number, Event::Looked(missing, result));
+            if let Some(offer) = found {
+                let save = Save {
+                    offer,
+                    path,
+                    stream,
+                    picture: None,
+                };
+                shelf_too.say(Say::Save(Box::new(save)));
+            }
         });
         let controls = setup.controls.clone();
         let pictures = lane(move |job: Job<Arc<Offer>>| {
@@ -230,6 +256,7 @@ impl Lanes {
             talk,
             sound,
             pictures,
+            looks,
             favorites,
             shelf,
         }
@@ -308,6 +335,10 @@ fn run(online: &Online, inbox: &Receiver<Message>, setup: Setup, mut show: impl 
     let lanes = Lanes::start(online, &setup, &private);
     let mut relay = Relay::new(Instant::now());
     relay.can_restore = about.can_restore();
+    relay.can_look = about.missing.is_some();
+    if cfg!(test) {
+        relay.played = Duration::from_secs(3);
+    }
     let mut number = 0;
     let mut client = Arc::new(Client::new(about.clone()));
     let mut login = None;
@@ -336,6 +367,7 @@ fn run(online: &Online, inbox: &Receiver<Message>, setup: Setup, mut show: impl 
             Some(Message::Say(say)) => Some(Event::Player(say)),
             Some(Message::Found(number, songs)) => Some(Event::Found(number, songs)),
             Some(Message::Restorable(number, song)) => Some(Event::Restorable(number, song)),
+            Some(Message::Missing(number, song)) => Some(Event::Missing(number, song)),
             // The rest belongs to a login that isn't used any more.
             Some(Message::Done(of, event)) => (of == number).then_some(event),
             Some(Message::Full(now)) => {
@@ -343,7 +375,7 @@ fn run(online: &Online, inbox: &Receiver<Message>, setup: Setup, mut show: impl 
                     full = Some(now);
                     show(Show::Full(now));
                 }
-                None
+                Some(Event::Full(now))
             }
             Some(Message::Press(Press::LookForRoom)) => {
                 let _ = lanes.shelf.send(Shelf::LookForRoom);
@@ -426,6 +458,14 @@ fn run(online: &Online, inbox: &Receiver<Message>, setup: Setup, mut show: impl 
                 }
                 Do::Picture(work) => {
                     let _ = lanes.pictures.send(Job {
+                        number,
+                        client,
+                        work,
+                    });
+                }
+                Do::Look(missing, stream) => {
+                    let work = (missing, stream);
+                    let _ = lanes.looks.send(Job {
                         number,
                         client,
                         work,
@@ -640,6 +680,7 @@ mod tests {
                     }
                     News::Found(number, songs) => site.found(number, songs),
                     News::Restorable(number, song) => site.restorable(number, song),
+                    News::Missing(number, song) => site.missing(number, song),
                     _ => {}
                 })
             });
@@ -699,6 +740,40 @@ mod tests {
         let login = format!("SITE_USER={EMAIL}\nSITE_PASSWORD='{PASSWORD}'\n");
         folder.write("private/online.env", login.as_bytes());
         folder
+    }
+
+    #[test]
+    fn a_missing_liked_song_is_found_by_the_name_of_its_file() {
+        let site = FakeSite::new();
+        site.offer(&program(&[2, 40, 60]));
+        site.state().favorites = "<h2>Your best songs</h2>
+            <a href='http://localhost/x?album=One%3A+Two+-+EP'>Rain / Snow by Ann</a>
+            <a href='x:takeoff(\"70\")'>x</a><br>
+            <h2>Your worst songs</h2>Nothing here</html>"
+            .into();
+        // Not in the first folder.
+        let file = "all/Winter/Ann-One%20Two%20-%20EP-Rain%20Snow.mp3";
+        site.state().sounds.insert(file.into(), TONE.repeat(5));
+        let folder = device("online-missing", &site);
+        folder.write(
+            "private/missing.json",
+            crate::missing::tests::example().as_bytes(),
+        );
+        let radio = Radio::start(folder.path(), 0);
+        radio.wait_for_title("Net 2");
+        let name = shelf::file_name("70", "Rain / Snow", "Ann");
+        let path = folder.path().join("songs").join(name);
+        let start = Instant::now();
+        while radio.tap("Rain / Snow") != Some(Tap::Liked) {
+            assert!(start.elapsed() < Duration::from_secs(25), "it never came");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let song = crate::song::Song::open(&path).unwrap();
+        assert_eq!(song.id.as_deref(), Some("70"));
+        assert_eq!(song.details.album, "One: Two - EP");
+        assert_eq!(site.count("name=all/"), 2);
+        // The site redirects to the file itself.
+        assert_eq!(site.count(file), 2);
     }
 
     /// Songs 1, 2, … of the site, called "Net 1", "Net 2", …

@@ -5,8 +5,9 @@
 //! would take away likes.
 
 use crate::{
+    missing,
     playlist::Tap,
-    site::Parts,
+    site::{self, Parts},
     text::{self, straight},
 };
 
@@ -25,6 +26,8 @@ pub struct Favorite {
     pub id: Option<String>,
     pub title: String,
     pub artist: String,
+    /// Empty if the page doesn't tell.
+    pub album: String,
     pub tap: Tap,
 }
 
@@ -58,12 +61,15 @@ struct Seen {
 /// A page that is being read.
 pub struct Unread {
     parts: Parts,
+    /// The parameter with the album in the links of a song.
+    album_in_link: Option<String>,
     inside: Inside,
     tag: Vec<u8>,
     line: Vec<u8>,
     /// The line as it was before its first link.
     before_link: Option<Vec<u8>>,
     id: Option<String>,
+    album: Option<String>,
     /// The last line that wasn't a song. It can be the name of the artist.
     above: String,
     part: Option<Part>,
@@ -73,7 +79,7 @@ pub struct Unread {
 }
 
 impl Unread {
-    pub fn new(mut parts: Parts) -> Self {
+    pub fn new(mut parts: Parts, album_in_link: Option<String>) -> Self {
         for text in [
             &mut parts.liked,
             &mut parts.disliked,
@@ -89,11 +95,13 @@ impl Unread {
         }
         Self {
             parts,
+            album_in_link,
             inside: Inside::Text,
             tag: Vec::new(),
             line: Vec::new(),
             before_link: None,
             id: None,
+            album: None,
             above: String::new(),
             part: None,
             seen: Default::default(),
@@ -158,6 +166,13 @@ impl Unread {
         if name == "a" && !tag.starts_with('/') && !self.line.trim_ascii().is_empty() {
             self.before_link.get_or_insert_with(|| self.line.clone());
         }
+        if name == "a"
+            && let Some(parameter) = &self.album_in_link
+            && let Some(album) =
+                site::attribute(tag, "href").and_then(|link| missing::parameter(&link, parameter))
+        {
+            self.album.get_or_insert(album);
+        }
         let tag = straight(&text::decode(tag));
         let mut before = self.parts.id_after.iter();
         if let Some((_, id)) = before.find_map(|before| tag.split_once(before)) {
@@ -177,6 +192,7 @@ impl Unread {
         let line = std::mem::take(&mut self.line);
         let line = self.before_link.take().unwrap_or(line);
         let id = self.id.take();
+        let album = self.album.take().unwrap_or_default();
         let line = straight(&text::decode(&String::from_utf8_lossy(&line)));
         let line = text::tidy(&line);
         self.ended |= line.contains(&self.parts.end);
@@ -230,6 +246,7 @@ impl Unread {
                 id,
                 title,
                 artist,
+                album,
                 tap: match part {
                     Part::Liked => Tap::Liked,
                     Part::Disliked => Tap::Disliked,
@@ -290,7 +307,7 @@ pub mod tests {
     }
 
     fn read(page: &str, size: usize) -> Option<Vec<(String, String, String, Tap)>> {
-        let mut unread = Unread::new(parts());
+        let mut unread = Unread::new(parts(), None);
         page.as_bytes()
             .chunks(size)
             .for_each(|piece| unread.read(piece));
@@ -375,13 +392,16 @@ pub mod tests {
     #[test]
     fn both_kinds_of_quotes_and_of_links_are_understood() {
         let read = |page: &str, nothing: &str| {
-            let mut unread = Unread::new(Parts {
-                liked: "Ann's best".into(),
-                disliked: "Ann’s worst".into(),
-                nothing: nothing.into(),
-                id_after: vec!["takeoff(".into(), "takeback(".into()],
-                ..parts()
-            });
+            let mut unread = Unread::new(
+                Parts {
+                    liked: "Ann's best".into(),
+                    disliked: "Ann’s worst".into(),
+                    nothing: nothing.into(),
+                    id_after: vec!["takeoff(".into(), "takeback(".into()],
+                    ..parts()
+                },
+                None,
+            );
             unread.read(page.as_bytes());
             unread.finish()
         };
@@ -399,8 +419,32 @@ pub mod tests {
     }
 
     #[test]
+    fn the_album_is_in_a_link_beside_the_song() {
+        let page = "<h2>Your best songs</h2><div><b>Ann</b><br>
+            <a href='http://x.example/buy?artist=Ann&amp;track=Rain&amp;album=One%3A+Two+%26+3' class='x'><img></a>
+            <a href='http://x.example/buy?artist=Ann&amp;track=Rain&amp;album=One%3A+Two+%26+3' class='x' target='_blank'>Rain by Ann</a>
+            &nbsp; <a href='#' onclick='takeoff(&quot;1&quot;);'>remove</a><br>
+            Snow by Ann <a href='#' onclick='takeoff(&quot;2&quot;);'>remove</a><br></div>
+            <h2>Your worst songs</h2>Nothing here</html>";
+        for (parameter, expected) in [
+            (Some("album"), "One: Two & 3"),
+            (Some("al"), ""),
+            (None, ""),
+        ] {
+            let mut unread = Unread::new(parts(), parameter.map(str::to_owned));
+            unread.read(page.as_bytes());
+            let songs = unread.finish().unwrap();
+            let songs: Vec<_> = songs
+                .iter()
+                .map(|song| (&*song.title, &*song.album))
+                .collect();
+            assert_eq!(songs, [("Rain", expected), ("Snow", "")]);
+        }
+    }
+
+    #[test]
     fn an_endless_page_does_not_fill_the_memory() {
-        let mut unread = Unread::new(parts());
+        let mut unread = Unread::new(parts(), None);
         unread.read(b"<h2>Your best songs</h2>");
         for _ in 0..MOST + 10 {
             unread.read(b"a by b<br>");

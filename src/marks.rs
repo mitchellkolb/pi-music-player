@@ -13,7 +13,12 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use crate::{favorites::Favorite, playlist::Tap, shelf, text};
+use crate::{
+    favorites::Favorite,
+    missing::{self, Missing, Outcome},
+    playlist::Tap,
+    shelf, text,
+};
 
 /// Only ever added to the older tables, see `library`.
 pub const TABLES: &str = "
@@ -40,7 +45,22 @@ pub const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS site_doubt (song TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS site_doubt_days (day INTEGER PRIMARY KEY);
     -- Files of disliked songs that are to be removed, so that a power cut doesn't stop it.
-    CREATE TABLE IF NOT EXISTS leaving (file TEXT PRIMARY KEY, id TEXT NOT NULL);";
+    CREATE TABLE IF NOT EXISTS leaving (file TEXT PRIMARY KEY, id TEXT NOT NULL);
+    -- Liked songs that aren't here, and what became of looking for their files.
+    CREATE TABLE IF NOT EXISTS looked_for (
+        id TEXT PRIMARY KEY,               -- as in site_marks
+        album TEXT NOT NULL,               -- empty if the site doesn't tell
+        tries INTEGER NOT NULL DEFAULT 0,  -- names that were wrong
+        bad INTEGER NOT NULL DEFAULT 0,    -- how often it wasn't any good
+        given_up INTEGER NOT NULL DEFAULT 0,
+        turn INTEGER NOT NULL DEFAULT 0    -- the order in which they were tried
+    );";
+
+/// Songs that are gone from this device, but can come back under the same name.
+pub fn is_lost(database: &Connection, file: &str) -> rusqlite::Result<()> {
+    let sql = "UPDATE songs SET missing = 1 WHERE file = ?";
+    database.execute(sql, [file]).map(|_| ())
+}
 
 /// The site says that a change can take an hour to show, in seconds.
 const TOLD_LASTS: i64 = 2 * 60 * 60;
@@ -224,7 +244,12 @@ fn by_file(index: &Index, marks: &[Mark]) -> (HashMap<String, Tap>, usize, usize
 pub fn find(database: &Connection, wanted: &[Wanted]) -> rusqlite::Result<Vec<Found>> {
     let index = Index::read(database)?;
     let marks = read_marks(database)?;
-    let can_wait = marks.iter().any(|mark| is_missing_like(&index, mark));
+    let given_up = given_up(database)?;
+    let can_wait = marks.iter().any(|mark| {
+        // Nobody could look for one without an id.
+        let id = mark.id.as_ref().filter(|id| !given_up.contains(*id));
+        id.is_some() && is_missing_like(&index, mark)
+    });
     let mut found = Vec::new();
     for song in wanted {
         let place = index.find(Some(&song.id), &song.title, &song.artist);
@@ -261,6 +286,72 @@ fn is_missing_like(index: &Index, mark: &Mark) -> bool {
             Place::Nowhere => true,
             Place::Unclear => false,
         }
+}
+
+/// Liked songs whose files can't be found on the site. They still come if the site plays them.
+fn given_up(database: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut ids = database.prepare("SELECT id FROM looked_for WHERE given_up")?;
+    let ids = ids.query_map([], |row| row.get(0))?;
+    ids.collect()
+}
+
+/// The liked song to look for next. Those with the fewest tries come first, so that a few
+/// difficult ones don't hold up the rest.
+pub fn missing(database: &Connection) -> rusqlite::Result<Option<Missing>> {
+    let marks = read_marks(database)?;
+    let index = Index::read(database)?;
+    let of_id: HashMap<&str, &Mark> = marks
+        .iter()
+        .filter(|mark| is_missing_like(&index, mark))
+        .filter_map(|mark| Some((mark.id.as_deref()?, mark)))
+        .collect();
+    let sql = "SELECT id, album, tries FROM looked_for WHERE NOT given_up
+               ORDER BY tries + bad, turn, rowid";
+    let mut songs = database.prepare(sql)?;
+    let mut rows = songs.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let Some(mark) = of_id.get(id.as_str()) else {
+            continue;
+        };
+        let file = match index.find(Some(&id), &mark.title, &mark.artist) {
+            Place::File(file) => file,
+            _ => shelf::file_name(&id, &mark.title, &mark.artist),
+        };
+        // Somebody here may have changed their mind, and the site doesn't know yet.
+        if read_tap(database, &file)?.is_some_and(|tap| tap != Tap::Liked) {
+            continue;
+        }
+        return Ok(Some(Missing {
+            song: Wanted {
+                id,
+                title: mark.title.clone(),
+                artist: mark.artist.clone(),
+            },
+            album: row.get(1)?,
+            path: file.into(),
+            tries: row.get::<_, i64>(2)? as usize,
+            careful: false,
+        }));
+    }
+    Ok(None)
+}
+
+/// Remembers what became of looking for a liked song.
+pub fn looked_for(database: &Connection, id: &str, outcome: Outcome) -> rusqlite::Result<()> {
+    let change = match outcome {
+        // The number of tries leads straight to the right name if the file is ever lost.
+        Outcome::Saved => "bad = 0",
+        Outcome::WrongName => "tries = tries + 1",
+        Outcome::NoNames => "given_up = 1",
+        Outcome::Bad => "bad = bad + 1, given_up = bad + 1 >= ?2",
+    };
+    let sql = format!(
+        "UPDATE looked_for SET {change}, turn = (SELECT max(turn) + 1 FROM looked_for)
+         WHERE id = ?1 AND ?2 > 0"
+    );
+    let most = missing::MOST_BAD as i64;
+    database.execute(&sql, params![id, most]).map(|_| ())
 }
 
 /// Never tapped is as good as taken back, but only a tap can be somebody's own.
@@ -392,7 +483,7 @@ pub fn next_to_leave(database: &Connection) -> rusqlite::Result<Option<(String, 
 /// The file is gone. Its song is still known, so that the dislike can be taken back.
 pub fn has_left(database: &Connection, file: &str, id: &str) -> rusqlite::Result<()> {
     know(database, id, file)?;
-    database.execute("UPDATE songs SET missing = 1 WHERE file = ?", [file])?;
+    is_lost(database, file)?;
     let sql = "DELETE FROM leaving WHERE file = ?";
     database.execute(sql, [file]).map(|_| ())
 }
@@ -413,7 +504,7 @@ pub fn forget(database: &Connection) -> rusqlite::Result<()> {
     database.execute_batch(
         "DELETE FROM taps; DELETE FROM site_marks; DELETE FROM site_marks_before;
          DELETE FROM site_marks_long; DELETE FROM site_doubt; DELETE FROM site_doubt_days;
-         DELETE FROM leaving;",
+         DELETE FROM leaving; DELETE FROM looked_for;",
     )
 }
 
@@ -484,6 +575,19 @@ pub fn sync(database: &Connection, favorites: Vec<Favorite>, now: i64) -> rusqli
         )?;
     }
     database.execute_batch("DELETE FROM site_doubt; DELETE FROM site_doubt_days;")?;
+    {
+        // With another album, the names to try are other ones.
+        let sql = "INSERT INTO looked_for (id, album) VALUES (?, ?)
+                   ON CONFLICT (id) DO UPDATE
+                   SET album = excluded.album, tries = 0, bad = 0, given_up = 0
+                   WHERE excluded.album NOT IN ('', album)";
+        let mut add = database.prepare(sql)?;
+        for song in favorites.iter().filter(|song| song.tap == Tap::Liked) {
+            if let Some(id) = &song.id {
+                add.execute([id, &song.album])?;
+            }
+        }
+    }
     let told: HashSet<&str> = before
         .iter()
         .filter(recent)
@@ -589,8 +693,83 @@ mod tests {
             id: (!id.is_empty()).then(|| id.into()),
             title: title.into(),
             artist: artist.into(),
+            album: format!("{title} - Single"),
             tap,
         }
+    }
+
+    #[test]
+    fn missing_liked_songs_are_looked_for_in_turn() {
+        let database = library(&["Here by Ann.mp3"]);
+        let next = || {
+            missing(&database)
+                .unwrap()
+                .map(|song| (song.song.id, song.tries))
+        };
+        let ordinary_waits = || {
+            let found = find(&database, &[wanted("9", "New", "Cid")]).unwrap();
+            found[0].can_wait
+        };
+        let list = |disliked: bool| {
+            let four = if disliked { Tap::Disliked } else { Tap::Liked };
+            vec![
+                favorite("1", "Here", "Ann", Tap::Liked),
+                favorite("2", "Rain", "Ann", Tap::Liked),
+                favorite("3", "Snow", "Ann", Tap::Liked),
+                favorite("4", "Hail", "Ann", four),
+                favorite("", "Fog", "Ann", Tap::Liked),
+            ]
+        };
+        assert_eq!(next(), None);
+        sync(&database, list(true), NOW).unwrap();
+        let first = missing(&database).unwrap().unwrap();
+        assert_eq!(first.album, "Rain - Single");
+        assert_eq!(first.path, PathBuf::from("Rain by Ann (2).mp3"));
+        assert_eq!(next(), Some(("2".into(), 0)));
+        looked_for(&database, "2", Outcome::WrongName).unwrap();
+        assert_eq!(next(), Some(("3".into(), 0)));
+        looked_for(&database, "3", Outcome::Bad).unwrap();
+        assert_eq!(next(), Some(("2".into(), 1)));
+        assert!(ordinary_waits());
+        // The same list again changes nothing, but a new like comes first.
+        sync(&database, list(false), NOW).unwrap();
+        assert_eq!(next(), Some(("4".into(), 0)));
+        // Somebody here has just taken that back.
+        let sql = "INSERT INTO taps (file, choice) VALUES ('Hail by Ann (4).mp3', 'neither')";
+        database.execute(sql, []).unwrap();
+        assert_eq!(next(), Some(("2".into(), 1)));
+        sync(&database, list(true), NOW).unwrap();
+
+        // One is here now, and nobody can find the other. Then ordinary songs are saved again.
+        database
+            .execute_batch(
+                "INSERT INTO songs (file, title, artist, missing)
+                 VALUES ('Rain by Ann (2).mp3', 'Rain', 'Ann', 0)",
+            )
+            .unwrap();
+        for _ in 0..missing::MOST_BAD - 1 {
+            assert_eq!(next(), Some(("3".into(), 0)));
+            assert!(ordinary_waits());
+            looked_for(&database, "3", Outcome::Bad).unwrap();
+        }
+        assert_eq!(next(), None);
+        assert!(!ordinary_waits());
+        // With another album it is worth another look.
+        let mut songs = list(true);
+        songs[2].album = "Winter".into();
+        sync(&database, songs, NOW).unwrap();
+        assert_eq!(next(), Some(("3".into(), 0)));
+        looked_for(&database, "3", Outcome::NoNames).unwrap();
+        assert_eq!(next(), None);
+        // A liked file that is lost comes back.
+        database
+            .execute("UPDATE songs SET missing = 1 WHERE file LIKE 'Here%'", [])
+            .unwrap();
+        let lost = missing(&database).unwrap().unwrap();
+        assert_eq!(
+            (lost.song.id.as_str(), lost.path),
+            ("1", "Here by Ann (1).mp3".into())
+        );
     }
 
     fn wanted(id: &str, title: &str, artist: &str) -> Wanted {

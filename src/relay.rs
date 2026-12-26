@@ -15,6 +15,7 @@ use crate::{
     favorites::Favorite,
     library::Change,
     marks::{Found, Wanted},
+    missing::{Missing, Outcome},
     player::{FromSite, Save, Say},
     playlist::Tap,
     program::Need,
@@ -70,6 +71,17 @@ const RESTORE_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// How often one is tried, both without an answer and with one that didn't help.
 const MOST_RESTORES: usize = 3;
 
+/// Every song that is played for so long brings another one that is liked, but not here yet.
+/// Somebody who skips needs the connection for something else.
+const PLAYED: Duration = Duration::from_secs(40);
+/// If the site has no file with that name, so many are tried in all before the next song.
+const MOST_NAMES: usize = 3;
+const NEXT_NAME: Duration = Duration::from_secs(6);
+/// Trouble so soon after looking for such a song can come from that.
+const RELATED: Duration = Duration::from_secs(60 * 60);
+/// Then nobody looks for any for so long. The library remembers it as well.
+const REST: Duration = Duration::from_secs(24 * 60 * 60);
+
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// One request to the site, or a few that belong together.
@@ -91,6 +103,8 @@ pub enum Do {
     /// Only one at a time. Answered by `Event::Fetched`.
     Fetch(Arc<Offer>, Arc<Stream>),
     Picture(Arc<Offer>),
+    /// A liked song that the site didn't offer. Only one at a time. Answered by `Event::Looked`.
+    Look(Missing, Arc<Stream>),
     /// Only one at a time. Answered by `Event::Favorites`.
     Favorites,
     /// Take back a dislike, not at the same time as `Favorites`. Answered by `Event::Restored`.
@@ -123,6 +137,12 @@ pub enum Event {
     Restored(Wanted, Result<Option<bool>, Trouble>),
     /// Whether a song is on this device now.
     Saved(Arc<Offer>, bool),
+    /// Whether there is too little room for new songs.
+    Full(bool),
+    /// A liked song to look for, if there is one. With the number of the question.
+    Missing(u64, Option<Missing>),
+    /// `None` if there is no name left to try.
+    Looked(Missing, Result<Option<Arc<Offer>>, Trouble>),
 }
 
 /// What the Account page says.
@@ -178,9 +198,49 @@ struct Tries {
     waiting: bool,
 }
 
+/// Bringing liked songs that aren't on this device.
+#[derive(Default)]
+struct Extra {
+    /// When to look for the next one, and how many names may still be tried.
+    at: Option<Instant>,
+    names: usize,
+    /// The number of the question to the library, while there is no answer.
+    question: Option<u64>,
+    looking: Option<Arc<Stream>>,
+    /// It has arrived and is being saved.
+    saving: Option<Arc<Offer>>,
+    /// When the site was last asked for one, and until when it is left alone.
+    asked: Option<Instant>,
+    rest: Option<Instant>,
+    /// The next song that is played doesn't bring one.
+    skip: bool,
+    full: bool,
+}
+
+impl Extra {
+    /// When something is to be done, if nothing else has to happen first.
+    fn wake(&self) -> Option<Instant> {
+        let busy = self.question.is_some() || self.looking.is_some() || self.saving.is_some();
+        self.at.filter(|_| !busy)
+    }
+
+    /// Nothing that is on its way is wanted any more.
+    fn stop(&mut self) {
+        self.at = None;
+        self.question = None;
+        if let Some(stream) = &self.looking {
+            stream.drop_it();
+        }
+    }
+}
+
 pub struct Relay {
     /// Whether the site can take back a dislike.
     pub can_restore: bool,
+    /// Whether anybody knows how to find liked songs that the site doesn't offer.
+    pub can_look: bool,
+    /// How long a song has to play before it brings one of them.
+    pub played: Duration,
     phase: Phase,
     /// Whether the player uses the site.
     online: bool,
@@ -231,6 +291,7 @@ pub struct Relay {
     restorable: Option<u64>,
     restoring: bool,
     restores: HashMap<String, Tries>,
+    extra: Extra,
     unclear: bool,
     shown: Option<State>,
     todo: Vec<Do>,
@@ -240,6 +301,8 @@ impl Relay {
     pub fn new(now: Instant) -> Self {
         Self {
             can_restore: false,
+            can_look: false,
+            played: PLAYED,
             phase: Phase::Off,
             online: false,
             login: None,
@@ -273,6 +336,7 @@ impl Relay {
             restorable: None,
             restoring: false,
             restores: HashMap::new(),
+            extra: Extra::default(),
             unclear: false,
             shown: None,
             todo: Vec::new(),
@@ -311,7 +375,8 @@ impl Relay {
                 // Otherwise nothing is waiting, or the end of the download comes first.
                 let fetch = self.let_go.iter().map(|(.., at)| *at);
                 let fetch = fetch.filter(|_| self.fetching.is_none()).min();
-                let list = list.into_iter().chain(fetch);
+                let extra = self.extra.wake().filter(|_| self.fetching.is_none());
+                let list = list.into_iter().chain(fetch).chain(extra);
                 list.chain(sync).chain(restore).min()
             }
             Phase::Off | Phase::SigningIn | Phase::Asking => None,
@@ -362,6 +427,7 @@ impl Relay {
                 self.restorable = None;
                 self.restore_at = None;
                 self.restores.clear();
+                self.extra.looking = None;
                 self.begin(now);
             }
             Event::OfflineOnly(on) => {
@@ -454,9 +520,103 @@ impl Relay {
                 self.restoring = false;
                 self.restored(&song, result, now);
             }
+            Event::Full(full) => self.extra.full = full,
+            Event::Missing(number, song) => {
+                if self.extra.question == Some(number) {
+                    self.extra.question = None;
+                    self.look_for(song, now);
+                }
+            }
+            Event::Looked(missing, result) => {
+                self.extra.looking = None;
+                self.looked(missing, result, now);
+            }
             Event::Saved(offer, saved) => {
+                let extra = self.extra.saving.take();
+                if extra.is_some_and(|extra| Arc::ptr_eq(&extra, &offer)) {
+                    // Without room it isn't the fault of the song.
+                    if saved {
+                        self.note(&offer.id, Outcome::Saved);
+                    } else if !self.extra.full {
+                        self.note(&offer.id, Outcome::Bad);
+                    }
+                    return;
+                }
                 self.todo.push(Do::Tell(FromSite::Saved(offer, saved)));
             }
+        }
+    }
+
+    fn note(&mut self, id: &str, outcome: Outcome) {
+        self.todo
+            .push(Do::Keep(Change::LookedFor(id.into(), outcome)));
+    }
+
+    /// Looks for a liked song on the site, unless it comes anyway or something else is more
+    /// important now.
+    fn look_for(&mut self, song: Option<Missing>, now: Instant) {
+        let Some(missing) = song else {
+            return;
+        };
+        self.extra.skip = missing.careful;
+        let is_coming = |offer: &Arc<Offer>| offer.id == missing.song.id;
+        if self.phase != Phase::Online || self.need.songs.iter().any(is_coming) {
+            return;
+        }
+        let stream = Arc::new(Stream::default());
+        self.extra.looking = Some(stream.clone());
+        self.extra.asked = Some(now);
+        self.todo.push(Do::Look(missing, stream));
+    }
+
+    fn looked(
+        &mut self,
+        missing: Missing,
+        result: Result<Option<Arc<Offer>>, Trouble>,
+        now: Instant,
+    ) {
+        let id = missing.song.id;
+        match result {
+            Ok(Some(offer)) => self.extra.saving = Some(offer),
+            Ok(None) => {
+                println!("online: the file of a liked song can't be found");
+                self.note(&id, Outcome::NoNames);
+                self.try_next(now);
+            }
+            Err(Trouble::Gone) => {
+                self.note(&id, Outcome::WrongName);
+                self.extra.names = self.extra.names.saturating_sub(1);
+                self.try_next(now);
+            }
+            Err(Trouble::Unwanted) => {}
+            // The next song that is played brings it.
+            Err(Trouble::SignedOut) => self.failed(Trouble::SignedOut, now),
+            Err(_) => {
+                // Another song is next, in case it was only this one.
+                self.note(&id, Outcome::Bad);
+                self.rest(now);
+            }
+        }
+    }
+
+    fn try_next(&mut self, now: Instant) {
+        let more = self.extra.names > 0 && self.online;
+        self.extra.at = more.then(|| now + NEXT_NAME);
+    }
+
+    /// The site is in trouble, which can come from asking for too much. The music itself is
+    /// more important, so it gets nothing else for a day.
+    fn rest(&mut self, now: Instant) {
+        println!("online: the site has trouble, so missing liked songs wait for a day");
+        self.extra.stop();
+        self.extra.asked = None;
+        self.extra.rest = Some(now + REST);
+        self.todo.push(Do::Keep(Change::SlowSite));
+    }
+
+    fn suspect(&mut self, now: Instant) {
+        if self.extra.asked.is_some_and(|at| at + RELATED > now) {
+            self.rest(now);
         }
     }
 
@@ -506,6 +666,10 @@ impl Relay {
             Say::Need(need) => self.need = need,
             Say::Started(offer, tap) => {
                 self.lists = 0;
+                if self.can_look && self.extra.rest.is_none_or(|until| until <= now) {
+                    self.extra.at = Some(now + self.played);
+                    self.extra.names = MOST_NAMES;
+                }
                 let like = match tap {
                     Some(Tap::Liked) if !offer.is_liked() => Some(true),
                     Some(Tap::Neither) if offer.is_liked() => Some(false),
@@ -554,6 +718,7 @@ impl Relay {
             self.todo.push(Do::Tell(FromSite::Online(false)));
         }
         self.phase = Phase::Off;
+        self.extra.stop();
         self.talk.clear();
         if let Some(list) = self.comparing.take() {
             self.fresh |= list.fresh;
@@ -748,6 +913,9 @@ impl Relay {
             self.phase = Phase::Doubt(now);
             return;
         }
+        if trouble != Trouble::Gone {
+            self.suspect(now);
+        }
         self.bad += 1;
         self.good_since = Some(now);
         if self.bad >= MOST_BAD {
@@ -760,6 +928,7 @@ impl Relay {
     /// Goes back to the songs on this device for a while.
     fn lose(&mut self, now: Instant) {
         println!("online: the site can't be used at the moment");
+        self.suspect(now);
         // A session can also be broken in a way that the site doesn't mention.
         let renewed = |at: Instant| at + BETWEEN_RENEWALS > now;
         if self.failures > 0 && !self.renewed.is_some_and(renewed) {
@@ -844,6 +1013,10 @@ impl Relay {
             })
         {
             let offer = offer.clone();
+            // The music comes first.
+            if let Some(stream) = &self.extra.looking {
+                stream.drop_it();
+            }
             let stream = Arc::new(Stream::default());
             self.fetching = Some((offer.clone(), stream.clone()));
             let sound = FromSite::Sound(offer.clone(), stream.clone());
@@ -852,6 +1025,19 @@ impl Relay {
                 self.todo.push(Do::Picture(offer.clone()));
             }
             self.todo.push(Do::Fetch(offer, stream));
+        }
+        if self.fetching.is_none() && self.extra.wake().is_some_and(|at| at <= now) {
+            self.extra.at = None;
+            if mem::take(&mut self.extra.skip) {
+                println!("online: no liked song this time, to be careful with the site");
+            } else if self.extra.full {
+                // By now there may be room again.
+                self.todo.push(Do::LookForRoom);
+            } else {
+                self.number += 1;
+                self.extra.question = Some(self.number);
+                self.todo.push(Do::Keep(Change::Missing(self.number)));
+            }
         }
         if self.syncing || self.restoring {
             return;
@@ -894,7 +1080,12 @@ impl Relay {
         let is_request = |work: &&Do| {
             matches!(
                 work,
-                Do::Talk(_) | Do::Fetch(..) | Do::Picture(_) | Do::Favorites | Do::Restore(_)
+                Do::Talk(_)
+                    | Do::Fetch(..)
+                    | Do::Picture(_)
+                    | Do::Look(..)
+                    | Do::Favorites
+                    | Do::Restore(_)
             )
         };
         let new = self.todo.iter().filter(is_request).count();
@@ -954,6 +1145,11 @@ mod tests {
         /// A dislike that the site should take back, and what it says to that.
         disliked: Option<Wanted>,
         restore: Result<Option<bool>, Trouble>,
+        /// How many liked songs are missing, and what becomes of looking for one. `None` means
+        /// that it arrives.
+        missing: usize,
+        look: Option<Trouble>,
+        careful: bool,
         /// Everything it was asked, with the time.
         asked: Vec<(Duration, String)>,
         told: Vec<String>,
@@ -978,6 +1174,9 @@ mod tests {
                 fetch: Ok(()),
                 disliked: None,
                 restore: Ok(Some(true)),
+                missing: 0,
+                look: None,
+                careful: false,
                 welcome,
                 asked: Vec::new(),
                 told: Vec::new(),
@@ -1052,6 +1251,34 @@ mod tests {
                         let song = song.filter(|song| !except.contains(&song.id));
                         answers.push(Event::Restorable(number, song));
                     }
+                    Do::Keep(Change::Missing(number)) => {
+                        let song = (self.missing > 0).then(|| Missing {
+                            song: Wanted {
+                                id: format!("m{}", self.missing),
+                                ..rain()
+                            },
+                            album: String::new(),
+                            path: "x.mp3".into(),
+                            tries: 0,
+                            careful: self.careful,
+                        });
+                        answers.push(Event::Missing(number, song));
+                    }
+                    Do::Look(missing, stream) => {
+                        self.asked.push((time, format!("look {}", missing.song.id)));
+                        let offer = Offer::test(&missing.song.id, "Rain", "Ann", true);
+                        let result = match self.look {
+                            _ if stream.is_unwanted() => Err(Trouble::Unwanted),
+                            Some(trouble) => Err(trouble),
+                            None => Ok(Some(offer.clone())),
+                        };
+                        let arrived = result.is_ok();
+                        answers.push(Event::Looked(missing, result));
+                        if arrived {
+                            self.missing -= 1;
+                            answers.push(Event::Saved(offer, true));
+                        }
+                    }
                     Do::Tell(FromSite::Online(online)) => self.online = online,
                     Do::Tell(news) => self.told.push(format!("{news:?}")),
                     Do::Remember(attempts) => self.attempts = attempts,
@@ -1080,6 +1307,20 @@ mod tests {
         fn asked(&mut self) -> Vec<String> {
             let asked = std::mem::take(&mut self.asked).into_iter();
             asked.map(|(_, what)| what).collect()
+        }
+
+        /// Songs that are played for so long each. Returns how many missing ones were asked for.
+        fn play(&mut self, songs: usize, time: Duration) -> usize {
+            self.asked.clear();
+            for _ in 0..songs {
+                self.hear(Event::Player(Say::Started(song("1", false), None)));
+                self.pass(time);
+            }
+            let looks = self
+                .asked
+                .iter()
+                .filter(|(_, what)| what.starts_with("look"));
+            looks.count()
         }
 
         fn need(&mut self, songs: Vec<Arc<Offer>>, more: bool) {
@@ -1731,6 +1972,155 @@ mod tests {
         world.hear(Event::Player(Say::Restore));
         world.pass(48 * 60 * MINUTE);
         assert_eq!(restores(&mut world), 0);
+    }
+
+    /// A site that is used, and a list of liked songs that aren't here.
+    fn world_with_missing(count: usize) -> World {
+        let mut world = World::new(Attempts::default());
+        world.relay.can_look = true;
+        world.missing = count;
+        world.pass(MINUTE);
+        assert!(world.online);
+        world.kept.clear();
+        world
+    }
+
+    const SONG: Duration = Duration::from_secs(4 * 60);
+
+    #[test]
+    fn every_song_that_is_played_brings_one_missing_liked_song() {
+        let mut world = world_with_missing(12);
+        assert_eq!(world.play(10, SONG), 10);
+        assert_eq!(world.missing, 2);
+        let saved = |id: &str| Change::LookedFor(id.into(), Outcome::Saved);
+        assert_eq!(world.kept[..2], [saved("m12"), saved("m11")]);
+        // Nobody listens to a song for a whole day, but if they do, it is still only one.
+        assert_eq!(world.play(1, REST), 1);
+        // Skipping brings none, however long it goes on.
+        assert_eq!(world.play(200, Duration::from_secs(20)), 0);
+        world.pass(SONG);
+        assert_eq!(world.missing, 0);
+        assert_eq!(world.play(10, SONG), 0);
+        // Without the private file nobody looks for any.
+        let mut world = world_with_missing(5);
+        world.relay.can_look = false;
+        assert_eq!(world.play(10, SONG), 0);
+    }
+
+    #[test]
+    fn wrong_names_cost_only_a_few_requests() {
+        let mut world = world_with_missing(5);
+        world.look = Some(Trouble::Gone);
+        assert_eq!(world.play(4, SONG), 4 * MOST_NAMES);
+        let wrong = Change::LookedFor("m5".into(), Outcome::WrongName);
+        assert!(world.kept.iter().all(|change| *change == wrong));
+        // That is no trouble.
+        assert!(world.online);
+        world.look = None;
+        assert_eq!(world.play(4, SONG), 4);
+    }
+
+    #[test]
+    fn the_first_sign_of_trouble_ends_it_for_a_day() {
+        let slow = |world: &World| world.kept.contains(&Change::SlowSite);
+        let day = |world: &mut World| world.play(23 * 15, SONG);
+        for trouble in [Trouble::Strange, Trouble::Unreachable] {
+            let mut world = world_with_missing(9000);
+            assert_eq!(world.play(3, SONG), 3);
+            world.look = Some(trouble);
+            assert_eq!(world.play(1, SONG), 1);
+            assert!(slow(&world), "{trouble:?}");
+            world.look = None;
+            // The music goes on as before.
+            assert!(world.online);
+            assert_eq!(day(&mut world), 0);
+            // Then only every second song brings one, as the library says.
+            world.careful = true;
+            world.pass(60 * MINUTE);
+            assert_eq!(world.play(20, SONG), 10);
+        }
+
+        // The site doesn't say what comes next any more, or a song doesn't arrive.
+        for say in [None, Some(Say::Trouble), Some(Say::TooSlow)] {
+            let mut world = world_with_missing(9000);
+            assert_eq!(world.play(3, SONG), 3);
+            match say {
+                Some(say) => world.hear(Event::Player(say)),
+                None => {
+                    world.site = Err(Trouble::Strange);
+                    world.need(vec![], true);
+                    world.site = Ok(());
+                }
+            }
+            assert!(slow(&world));
+            assert_eq!(day(&mut world), 0);
+            world.pass(60 * MINUTE);
+            assert!(world.play(5, SONG) > 0);
+        }
+
+        // Long after the last one it can't be the reason, and a song that is gone isn't either.
+        let mut world = world_with_missing(9000);
+        assert_eq!(world.play(3, SONG), 3);
+        world.fetch = Err(Trouble::Gone);
+        world.need(vec![song("1", false)], false);
+        assert!(!slow(&world));
+        world.fetch = Ok(());
+        world.pass(RELATED);
+        world.hear(Event::Player(Say::Trouble));
+        assert!(!slow(&world));
+        // An ended session is usual.
+        assert_eq!(world.play(3, SONG), 3);
+        world.look = Some(Trouble::SignedOut);
+        assert_eq!(world.play(1, SONG), 1);
+        assert!(!slow(&world) && world.online);
+    }
+
+    #[test]
+    fn the_music_always_comes_before_a_missing_song() {
+        let mut world = world_with_missing(5);
+        world.hear(Event::Player(Say::Started(song("1", false), None)));
+        world.now += PLAYED;
+        let todo = world.relay.step(None, world.now);
+        let [Do::Keep(Change::Missing(number))] = todo[..] else {
+            panic!("{todo:?}");
+        };
+        let missing = Missing {
+            song: rain(),
+            album: String::new(),
+            path: "x.mp3".into(),
+            tries: 0,
+            careful: false,
+        };
+        let answer = Event::Missing(number, Some(missing.clone()));
+        let todo = world.relay.step(Some(answer), world.now);
+        let [Do::Look(_, stream)] = &todo[..] else {
+            panic!("{todo:?}");
+        };
+        assert!(!stream.is_unwanted());
+        // Somebody skips, so the next song has to come at once.
+        world.need(vec![song("2", false)], false);
+        assert!(stream.is_unwanted());
+        world.asked();
+        world.hear(Event::Looked(missing, Err(Trouble::Unwanted)));
+        world.pass(60 * MINUTE);
+        assert_eq!(world.asked(), [""; 0]);
+        // It was nobody's fault, so the next song brings it.
+        assert!(!world.kept.contains(&Change::SlowSite));
+        assert_eq!(world.play(1, SONG), 1);
+
+        // A song that the site plays anyway isn't brought as well.
+        let mut world = world_with_missing(5);
+        world.need(vec![song("m5", true)], false);
+        assert_eq!(world.play(1, SONG), 0);
+        // Without room only the room is looked at.
+        world.need(vec![], false);
+        world.hear(Event::Full(true));
+        assert_eq!(world.play(3, SONG), 0);
+        world.hear(Event::Full(false));
+        assert_eq!(world.play(3, SONG), 3);
+        // Offline only is meant for everything.
+        world.hear(Event::OfflineOnly(true));
+        assert_eq!(world.play(3, SONG), 0);
     }
 
     #[test]

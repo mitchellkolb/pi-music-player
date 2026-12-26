@@ -65,7 +65,7 @@ them it plays the songs on the device, as always.
 While the connection works, the next song comes from the site, in the order of the site. It is
 loaded ahead, so short dropouts aren't heard. A song that is on the device already plays from there
 and isn't downloaded. New songs are saved, but as long as liked ones are missing on the device, only
-those are. When the connection fails, the songs on the device go
+those are, apart from the ones that nobody can find. When the connection fails, the songs on the device go
 on, and the site is used again once it has worked for a while. Like and Dislike also reach the site,
 and so does taking a song off the disliked ones. Its own lists of likes and dislikes are brought
 down about once a day. If one of them is suddenly much shorter, it only counts once it has come on
@@ -77,6 +77,16 @@ and artwork, unless less than 5 GB would stay free. Existing files are never cha
 
 A login that the site refuses is never tried again by itself, because that could lock the account.
 `signin.json` remembers this. If it is damaged, Settings → Account asks before the login is tried.
+
+### Damaged songs
+
+The player listens to every song on the device once, one every five minutes and only with time that
+nothing else needs, and again after 120 days. New songs are checked before they are saved. A song
+counts as damaged if it can't be played, or if more than a tenth of it is missing. It is looked
+at again a day later, and only removed if it was read exactly the same way and is still damaged.
+Songs that the card can't read are never removed. If more than 10 songs seem to be damaged at once,
+none is, because then it is probably the card. A liked song that was removed is brought again like
+any other that is missing. The journal says which ones were removed.
 
 ### The site description
 
@@ -153,6 +163,34 @@ are needed, and others aren't allowed.
   Curly quotes count as straight ones.
 - `favorites.restore` is the form that takes back a dislike, sent to the same place. Without it, a
   song that is taken off the disliked ones here stays disliked on the site.
+
+### Liked songs that are missing
+
+A site may only hand out the songs that it wants to play next. If the names of its files are made
+from artist, album and title, the player can bring the other liked songs too. How they are named is
+in a third private file beside the others. Without it, liked songs only come when the site plays
+them. This is an example of `missing.json`:
+
+```json
+{
+  "version": 1,
+  "album_in_link": "album",
+  "file": "all/{folder}/{artist}-{album}-{title}.mp3",
+  "folders": ["Main", "Winter"],
+  "single": "Single",
+  "endings": [" - Single", " - EP"]
+}
+```
+
+- `album_in_link` is the parameter that has the album, in a link on the same line as the song on the
+  page with the favorites. `single` stands for the album of a song that came out alone, and
+  `endings` are what the name of an album can end with there.
+- The player tries up to 15 names for a song: with and without punctuation, brackets and endings, in
+  every one of the `folders`. Then it gives up on that song until the site plays it.
+- Every song that comes from the site and is played for 40 seconds brings one liked song that is
+  missing. Wrong names cost at most three small requests each time.
+- If the site has any trouble within an hour of that, nothing is brought for a day. After that only
+  every second song brings one, until 20 have arrived.
 
 ## Wi-Fi and clock
 

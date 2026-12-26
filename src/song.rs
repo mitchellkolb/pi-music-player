@@ -31,10 +31,26 @@ pub struct Song {
     pub rate: u32,
     /// Pieces that couldn't be decoded so far.
     pub damaged: usize,
+    /// How long it says it is, in seconds. 0 if it doesn't.
+    promised: f64,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track: u32,
     samples: Vec<f32>,
+}
+
+/// What there was to hear in a song.
+pub struct Heard {
+    pub seconds: f64,
+    promised: f64,
+    pub damaged: usize,
+}
+
+impl Heard {
+    /// Whether nearly all of the song is there. Damaged pieces count as missing.
+    pub fn is_whole(&self) -> bool {
+        self.seconds > 0.0 && self.seconds >= 0.9 * self.promised
+    }
 }
 
 impl Song {
@@ -48,6 +64,10 @@ impl Song {
     pub fn from_stream(stream: &Arc<Stream>) -> io::Result<(Self, Progress)> {
         let (reader, progress) = stream::read(stream);
         Ok((Self::read_from(Box::new(reader))?, progress))
+    }
+
+    pub fn from_data(data: Vec<u8>) -> io::Result<Self> {
+        Self::read_from(Box::new(io::Cursor::new(data)))
     }
 
     fn read_from(source: Box<dyn MediaSource>) -> io::Result<Self> {
@@ -89,8 +109,10 @@ impl Song {
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(parameters, &AudioDecoderOptions::default())
             .map_err(unreadable)?;
+        let promised = track.num_frames.unwrap_or(0) as f64 / f64::from(rate);
         let track = track.id;
         Ok(Self {
+            promised,
             details,
             artwork,
             id,
@@ -101,6 +123,20 @@ impl Song {
             track,
             samples: Vec::new(),
         })
+    }
+
+    /// Decodes all of it, from here to the end.
+    pub fn listen(mut self) -> Heard {
+        let mut samples = 0;
+        while let Some(piece) = self.read() {
+            samples += piece.len();
+        }
+        Heard {
+            // Always two channels.
+            seconds: samples as f64 / 2.0 / f64::from(self.rate),
+            promised: self.promised,
+            damaged: self.damaged,
+        }
     }
 
     /// Decodes the next piece of sound as interleaved stereo. `None` means the song is over.
