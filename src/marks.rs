@@ -38,7 +38,9 @@ pub const TABLES: &str = "
     );
     -- A list with far fewer songs that isn't believed yet, and the days when it came.
     CREATE TABLE IF NOT EXISTS site_doubt (song TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS site_doubt_days (day INTEGER PRIMARY KEY);";
+    CREATE TABLE IF NOT EXISTS site_doubt_days (day INTEGER PRIMARY KEY);
+    -- Files of disliked songs that are to be removed, so that a power cut doesn't stop it.
+    CREATE TABLE IF NOT EXISTS leaving (file TEXT PRIMARY KEY, id TEXT NOT NULL);";
 
 /// The site says that a change can take an hour to show, in seconds.
 const TOLD_LASTS: i64 = 2 * 60 * 60;
@@ -66,6 +68,11 @@ pub struct Found {
     pub own: bool,
     /// The library couldn't look it up, so the path is only a guess.
     pub unknown: bool,
+    /// It can be played from its file, so it needn't be downloaded.
+    pub has_file: bool,
+    /// Unless somebody likes it, it isn't saved for now, because there are liked songs that
+    /// aren't on this device yet. They come first.
+    pub can_wait: bool,
 }
 
 impl Found {
@@ -78,6 +85,8 @@ impl Found {
             tap: None,
             own: false,
             unknown: true,
+            has_file: false,
+            can_wait: false,
         }
     }
 }
@@ -215,18 +224,19 @@ fn by_file(index: &Index, marks: &[Mark]) -> (HashMap<String, Tap>, usize, usize
 pub fn find(database: &Connection, wanted: &[Wanted]) -> rusqlite::Result<Vec<Found>> {
     let index = Index::read(database)?;
     let marks = read_marks(database)?;
+    let can_wait = marks.iter().any(|mark| is_missing_like(&index, mark));
     let mut found = Vec::new();
     for song in wanted {
         let place = index.find(Some(&song.id), &song.title, &song.artist);
         let name = || shelf::file_name(&song.id, &song.title, &song.artist);
-        let (file, on_device) = match place {
+        let (file, on_device, has_file) = match place {
             Place::File(file) => {
                 let on_device = index.files.contains(&file);
-                (file, on_device)
+                (file, on_device, on_device)
             }
-            Place::Nowhere => (name(), false),
+            Place::Nowhere => (name(), false, false),
             // There is one already, so it isn't saved. But nobody can say which one it is.
-            Place::Unclear => (name(), true),
+            Place::Unclear => (name(), true, false),
         };
         let tap = read_tap(database, &file)?;
         let site = mark_of(&marks, song);
@@ -236,9 +246,21 @@ pub fn find(database: &Connection, wanted: &[Wanted]) -> rusqlite::Result<Vec<Fo
             tap: tap.or(site),
             own: is_own(tap, site),
             unknown: false,
+            has_file,
+            can_wait,
         });
     }
     Ok(found)
+}
+
+/// Whether the site has it as liked, but it isn't on this device.
+fn is_missing_like(index: &Index, mark: &Mark) -> bool {
+    mark.tap == Tap::Liked
+        && match index.find(mark.id.as_deref(), &mark.title, &mark.artist) {
+            Place::File(file) => !index.files.contains(&file),
+            Place::Nowhere => true,
+            Place::Unclear => false,
+        }
 }
 
 /// Never tapped is as good as taken back, but only a tap can be somebody's own.
@@ -310,6 +332,71 @@ pub fn restorable(database: &Connection, except: &[String]) -> rusqlite::Result<
     Ok(None)
 }
 
+/// The files of disliked songs that can be removed, with the ids of the songs. Only those for
+/// which nothing is in doubt: the site itself lists the song as disliked, nobody likes one with
+/// the same name, and the file says in every way that it is this song.
+pub fn removable(database: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let index = Index::read(database)?;
+    let marks = read_marks(database)?;
+    let (files, ..) = by_file(&index, &marks);
+    let key = |mark: &Mark| text::key(&mark.title, &mark.artist);
+    let liked = marks.iter().filter(|mark| mark.tap == Tap::Liked);
+    let liked: HashSet<String> = liked.filter_map(key).collect();
+    let mut removable: Vec<(String, String)> = Vec::new();
+    // The list can have the same song twice.
+    let mut seen = HashSet::new();
+    for mark in &marks {
+        // What was only told here comes with the site's next list.
+        let (Tap::Disliked, None, Some(id)) = (mark.tap, mark.told, &mark.id) else {
+            continue;
+        };
+        let Place::File(file) = index.find(Some(id), &mark.title, &mark.artist) else {
+            continue;
+        };
+        let is_certain = index.file_of.get(id) == Some(&file)
+            || text::is_named(&file, &mark.title, &mark.artist);
+        if is_certain
+            && index.files.contains(&file)
+            && files.get(&file) == Some(&Tap::Disliked)
+            && key(mark).is_some_and(|key| !liked.contains(&key))
+            && read_tap(database, &file)? == Some(Tap::Disliked)
+            && seen.insert(file.clone())
+        {
+            removable.push((file, id.clone()));
+        }
+    }
+    Ok(removable)
+}
+
+/// From now on these are to be removed.
+pub fn send_away(database: &Connection, songs: &[(String, String)]) -> rusqlite::Result<()> {
+    let sql = "INSERT OR REPLACE INTO leaving (file, id) VALUES (?, ?)";
+    let mut add = database.prepare(sql)?;
+    for (file, id) in songs {
+        add.execute([file, id])?;
+    }
+    Ok(())
+}
+
+/// The next file to remove, with the id of its song. One that isn't disliked any more stays.
+pub fn next_to_leave(database: &Connection) -> rusqlite::Result<Option<(String, String)>> {
+    database.execute(
+        "DELETE FROM leaving WHERE file NOT IN (SELECT file FROM taps WHERE choice = 'disliked')",
+        [],
+    )?;
+    let sql = "SELECT file, id FROM leaving LIMIT 1";
+    let next = database.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)));
+    next.optional()
+}
+
+/// The file is gone. Its song is still known, so that the dislike can be taken back.
+pub fn has_left(database: &Connection, file: &str, id: &str) -> rusqlite::Result<()> {
+    know(database, id, file)?;
+    database.execute("UPDATE songs SET missing = 1 WHERE file = ?", [file])?;
+    let sql = "DELETE FROM leaving WHERE file = ?";
+    database.execute(sql, [file]).map(|_| ())
+}
+
 /// Gives a song that has just been saved what the site says about it.
 pub fn welcome(database: &Connection, song: &Wanted, file: &str) -> rusqlite::Result<()> {
     know(database, &song.id, file)?;
@@ -325,7 +412,8 @@ pub fn welcome(database: &Connection, song: &Wanted, file: &str) -> rusqlite::Re
 pub fn forget(database: &Connection) -> rusqlite::Result<()> {
     database.execute_batch(
         "DELETE FROM taps; DELETE FROM site_marks; DELETE FROM site_marks_before;
-         DELETE FROM site_marks_long; DELETE FROM site_doubt; DELETE FROM site_doubt_days;",
+         DELETE FROM site_marks_long; DELETE FROM site_doubt; DELETE FROM site_doubt_days;
+         DELETE FROM leaving;",
     )
 }
 
@@ -688,6 +776,78 @@ mod tests {
         assert_eq!((found.tap, found.own), (Some(Tap::Liked), true));
         forget(&database).unwrap();
         assert_eq!(next(&[]), None);
+    }
+
+    #[test]
+    fn only_songs_that_are_disliked_for_certain_can_be_removed() {
+        let files = [
+            "Sure by X.mp3",
+            "Known by X.mp3",
+            "Liked too by X.mp3",
+            "Twice by X.mp3",
+            "Twice (2) by X.mp3",
+            "Own by X.mp3",
+            "New by X.mp3",
+            "Other by Y.mp3",
+            "Nothing by X.mp3",
+        ];
+        let database = library(&files);
+        let run = |sql: &str| database.execute(sql, []).unwrap();
+        run("UPDATE songs SET title = 'Twice' WHERE file LIKE 'Twice%'");
+        // The name says one song, and the inside another one.
+        run("UPDATE songs SET title = 'Inside', artist = 'X' WHERE file LIKE 'Other%'");
+        run("UPDATE songs SET title = 'By id', artist = 'X' WHERE file LIKE 'Known%'");
+        know(&database, "2", "Known by X.mp3").unwrap();
+        let no = |id, title| favorite(id, title, "X", Tap::Disliked);
+        let page = vec![
+            no("1", "Sure"),
+            no("10", "Sure"),
+            no("2", "By id"),
+            no("3", "Liked too"),
+            favorite("4", "Liked too", "X", Tap::Liked),
+            no("5", "Twice"),
+            no("6", "Own"),
+            no("7", "Inside"),
+            no("", "Nothing"),
+            no("9", "Elsewhere"),
+        ];
+        changed(sync(&database, page, NOW));
+        tap(&database, "Own by X.mp3", Tap::Liked);
+        // The site has been told, but its list doesn't have it yet.
+        tap(&database, "New by X.mp3", Tap::Disliked);
+        told(&database, &wanted("8", "New", "X"), Tap::Disliked, NOW).unwrap();
+        let mut sure = removable(&database).unwrap();
+        sure.sort();
+        let pair = |file: &str, id: &str| (file.to_owned(), id.to_owned());
+        assert_eq!(
+            sure,
+            [pair("Known by X.mp3", "2"), pair("Sure by X.mp3", "1")]
+        );
+
+        // Taking the dislike back in time saves the file.
+        send_away(&database, &sure).unwrap();
+        tap(&database, "Sure by X.mp3", Tap::Neither);
+        let next = next_to_leave(&database).unwrap();
+        assert_eq!(next, Some(pair("Known by X.mp3", "2")));
+        has_left(&database, "Known by X.mp3", "2").unwrap();
+        assert_eq!(next_to_leave(&database), Ok(None));
+        // Afterwards it still can be taken back on the site.
+        tap(&database, "Known by X.mp3", Tap::Neither);
+        let song = restorable(&database, &["1".into(), "6".into(), "10".into()]).unwrap();
+        assert_eq!(song.map(|song| song.id), Some("2".into()));
+    }
+
+    #[test]
+    fn other_new_songs_wait_until_every_liked_one_is_here() {
+        let database = library(&["A by X.mp3"]);
+        let page = |title: &str| vec![favorite("1", title, "X", Tap::Liked)];
+        let new = wanted("7", "New", "X");
+        let waits = || find(&database, std::slice::from_ref(&new)).unwrap()[0].can_wait;
+        assert!(!waits());
+        changed(sync(&database, page("B"), NOW));
+        assert!(waits());
+        changed(sync(&database, page("A"), NOW));
+        assert!(!waits());
     }
 
     #[test]

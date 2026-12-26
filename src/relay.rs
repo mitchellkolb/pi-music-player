@@ -1499,6 +1499,8 @@ mod tests {
             tap: Some(Tap::Liked),
             own: true,
             unknown: false,
+            has_file: false,
+            can_wait: false,
         }]
     }
 

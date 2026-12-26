@@ -105,6 +105,14 @@ pub fn key(title: &str, artist: &str) -> Option<String> {
     (!title.is_empty() && !artist.is_empty()).then(|| format!("{title}/{artist}"))
 }
 
+/// Whether a file with this name says that it is this song.
+pub fn is_named(file: &str, title: &str, artist: &str) -> bool {
+    let plain = |text: &str| simplify(&spell_notes(&decode(text).to_lowercase()));
+    let (file, title, artist) = (plain(file), plain(title), plain(artist));
+    let is_in = |part: &str| !part.is_empty() && file.contains(part);
+    is_in(&title) && is_in(&artist)
+}
+
 fn simplify(text: &str) -> String {
     let words = text.split(|c: char| c.is_whitespace() || c == '&');
     let words = words.filter(|word| *word != "and");

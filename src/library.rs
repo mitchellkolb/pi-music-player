@@ -5,7 +5,7 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fs, io,
     path::{Path, PathBuf},
@@ -27,6 +27,11 @@ use crate::{
 /// Songs whose details are saved together, to spare the SD card. Few enough that a tap
 /// doesn't have to wait long for its turn.
 const BATCH: usize = 20;
+
+/// Never more disliked songs than this are removed without asking, because so many new ones
+/// at once can also be a mistake of the site.
+const MOST_DISLIKED: usize = 25;
+const REMOVE: &str = "remove disliked";
 
 /// Changes to these must keep older versions of the player working, because an update can be
 /// rolled back after it has already opened the database. Add to them, don't rename or remove.
@@ -78,6 +83,8 @@ pub enum Change {
     Bluetooth(bool),
     /// Whether the music site isn't to be used.
     OfflineOnly(bool),
+    /// Whether disliked songs are removed from this device, now and in the future.
+    RemoveDisliked(bool),
     /// Which file a song of the music site is.
     SiteSong(String, PathBuf),
     /// The site has accepted this tap.
@@ -104,6 +111,18 @@ pub struct Settings {
     pub volume: Levels,
     pub sound: Saved,
     pub offline_only: bool,
+}
+
+/// The disliked songs that are still on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dislikes {
+    /// Whether they are removed.
+    pub on: bool,
+    /// How many are being removed now.
+    pub leaving: usize,
+    /// How many others could be removed, and how much room they take, in bytes.
+    pub removable: usize,
+    pub size: u64,
 }
 
 /// What a look at the music folder found.
@@ -216,14 +235,16 @@ impl Library {
         })
     }
 
-    /// Every song that can be played now, by artist and title.
+    /// Every song that can be played now, by artist and title. Disliked ones are also there
+    /// without a file, so that the dislike can be taken back.
     pub fn songs(&self) -> rusqlite::Result<Vec<Entry>> {
         self.database
             .prepare(
                 // Every tap is a new row in its table, so the numbers of the rows show in which
                 // order they were made.
-                "SELECT file, title, artist, choice, taps.rowid
-                 FROM songs LEFT JOIN taps USING (file) WHERE NOT missing
+                "SELECT file, title, artist, choice, taps.rowid, missing
+                 FROM songs LEFT JOIN taps USING (file)
+                 WHERE NOT missing OR choice = 'disliked'
                  ORDER BY artist COLLATE NOCASE, title COLLATE NOCASE, file",
             )?
             .query_map([], |row| {
@@ -244,6 +265,7 @@ impl Library {
                     artist: details.artist,
                     turn: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     tap: choice.as_deref().and_then(Tap::from_name),
+                    gone: row.get(5)?,
                 })
             })?
             .collect()
@@ -337,11 +359,21 @@ impl Library {
                     if old.is_some_and(|old| old != *owner) {
                         println!("library: another account, so its likes start afresh");
                         marks::forget(&all)?;
+                        // Whoever this is hasn't agreed to it.
+                        all.execute("DELETE FROM settings WHERE name = ?", [REMOVE])?;
                     }
                     ("account", owner.clone())
                 }
                 Change::Flush | Change::Find(..) | Change::Sync(_) | Change::Restorable(..) => {
                     continue;
+                }
+                Change::RemoveDisliked(on) => {
+                    if *on {
+                        marks::send_away(&all, &marks::removable(&all)?)?;
+                    } else {
+                        all.execute("DELETE FROM leaving", [])?;
+                    }
+                    (REMOVE, if *on { "on" } else { "off" }.into())
                 }
                 Change::OfflineOnly(on) => ("offline only", if *on { "on" } else { "off" }.into()),
                 Change::List(List::All) => ("list", "all".into()),
@@ -412,9 +444,80 @@ impl Library {
     pub fn sync(&mut self, favorites: Vec<Favorite>) -> rusqlite::Result<Synced> {
         let all = self.database.transaction()?;
         let result = marks::sync(&all, favorites, now())?;
+        if result != Synced::Unlikely && removes_disliked(&all)? {
+            let songs = not_leaving(&all)?;
+            if songs.len() <= MOST_DISLIKED {
+                marks::send_away(&all, &songs)?;
+            } else {
+                let count = songs.len();
+                println!("library: {count} new dislikes at once, so somebody has to agree first");
+            }
+        }
         all.commit()?;
         Ok(result)
     }
+
+    pub fn dislikes(&self) -> rusqlite::Result<Dislikes> {
+        let songs = not_leaving(&self.database)?;
+        let mut size = 0;
+        let mut look = self
+            .database
+            .prepare("SELECT size FROM songs WHERE file = ?")?;
+        for (file, _) in &songs {
+            size += look.query_row([file], |row| row.get::<_, i64>(0))?;
+        }
+        let sql = "SELECT count(*) FROM leaving";
+        let leaving: i64 = self.database.query_row(sql, [], |row| row.get(0))?;
+        Ok(Dislikes {
+            on: removes_disliked(&self.database)?,
+            leaving: leaving as usize,
+            removable: songs.len(),
+            size: size as u64,
+        })
+    }
+
+    /// Removes the next disliked song from the disk. Returns whether there was one. The power
+    /// can fail at any time: a file that is gone already counts as removed.
+    pub fn remove_disliked(&mut self) -> Result<bool, Box<dyn Error>> {
+        // What is only in memory isn't reason enough.
+        if !self.on_disk || !removes_disliked(&self.database)? {
+            return Ok(false);
+        }
+        let Some((file, id)) = marks::next_to_leave(&self.database)? else {
+            return Ok(false);
+        };
+        let path = self.folder.join(&file);
+        if path.parent() != Some(&self.folder) || name_of(&path) != file {
+            return Err("a name that leads out of the music folder".into());
+        }
+        // Only a file, whatever has this name.
+        match fs::symlink_metadata(&path) {
+            Ok(about) if !about.is_file() => return Err(format!("{file} isn't a file").into()),
+            Ok(_) => fs::remove_file(&path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let change = self.database.transaction()?;
+        marks::has_left(&change, &file, &id)?;
+        change.commit()?;
+        Ok(true)
+    }
+}
+
+fn removes_disliked(database: &Connection) -> rusqlite::Result<bool> {
+    let sql = "SELECT value = 'on' FROM settings WHERE name = ?";
+    let on = database.query_row(sql, [REMOVE], |row| row.get(0));
+    Ok(on.optional()?.unwrap_or(false))
+}
+
+/// The disliked songs that could be removed, but aren't about to be.
+fn not_leaving(database: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut leaving = database.prepare("SELECT file FROM leaving")?;
+    let leaving = leaving.query_map([], |row| row.get(0))?;
+    let leaving: HashSet<String> = leaving.collect::<Result<_, _>>()?;
+    let mut songs = marks::removable(database)?;
+    songs.retain(|(file, _)| !leaving.contains(file));
+    Ok(songs)
 }
 
 /// In seconds, for comparing with other times from here.
@@ -982,6 +1085,8 @@ mod tests {
             tap: Some(Tap::Disliked),
             own: true,
             unknown: false,
+            has_file: true,
+            can_wait: false,
         };
         assert_eq!(found, [expected]);
         assert_eq!(rows(&library), [row("a.mp3", "One", "Ann", "")]);
@@ -1034,14 +1139,23 @@ mod tests {
         assert!(library.size().unwrap() > 0);
         fs::remove_file(folder.path().join("a.mp3")).unwrap();
         library.refresh().unwrap();
-        // A song that isn't there isn't listed and takes no room, but the choice stays.
-        assert_eq!(taps(&library), []);
+        // A song that isn't there takes no room, but the choice stays, and it can be changed.
+        assert_eq!(taps(&library), [Some(Tap::Disliked)]);
+        assert!(library.songs().unwrap()[0].gone);
         assert_eq!(library.size().unwrap(), 0);
         let data = Mp3::new().tags("Other", "Bob", "").build();
         folder.write("a.mp3", &data);
         library.refresh().unwrap();
         assert_eq!(taps(&library), [Some(Tap::Disliked)]);
         assert_eq!(library.size().unwrap(), data.len() as u64);
+        assert!(!library.songs().unwrap()[0].gone);
+        // Without a dislike, there is no reason to list it.
+        library
+            .save(&[Change::Tap("a.mp3".into(), Some(Tap::Neither))])
+            .unwrap();
+        fs::remove_file(folder.path().join("a.mp3")).unwrap();
+        library.refresh().unwrap();
+        assert_eq!(taps(&library), []);
     }
 
     /// The liked songs, the latest first.

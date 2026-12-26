@@ -4,23 +4,31 @@ A touchscreen music player for a Raspberry Pi 3B+, written in Rust with Slint.
 
 It plays the MP3 files in one folder and starts by itself after a boot. Songs can be liked or
 disliked, and it plays either all songs or only the liked ones. A disliked song never comes up
-again, but its file stays. The order is random unless Shuffle is switched off in Settings; then
-it goes by artist and title.
+again, and its file stays unless removing is switched on (see [Songs](#songs)). The order is random,
+and liked songs play twice as often as others. With Shuffle switched off in Settings, it goes by
+artist and title, and every song plays once.
 
 ## Songs
 
 Put the songs in `/var/lib/pi-music/songs` on the Pi, or make that a link to the folder that
-holds them. The player reads them into `/var/lib/pi-music/library.db` and never changes or deletes
-a song. It only adds new ones, and only with [online music](#online-music). New songs are found the
-next time the player starts.
+holds them. The player reads them into `/var/lib/pi-music/library.db` and never changes a song. It
+only adds new ones, and only with [online music](#online-music). New songs are found the next time
+the player starts.
+
+Settings → Storage can remove disliked songs from the card, after a question. This is off at first
+and is switched off again by another account. From then on, songs that are disliked later are
+deleted too, once the site's own list has them as disliked, which takes about a day. A song stays
+if anything about it is unclear, such as a liked song with the same name or a file whose name
+doesn't fit. More than 25 new ones at once wait until somebody agrees again.
 
 Likes, dislikes and settings are only in that database, so back it up if they matter. A
 damaged one is set aside as `library.db.damaged` and replaced, with every choice that can still
 be read.
 
 Settings lists the liked and the disliked songs, the latest first, and takes songs off either
-list. A song whose file is gone isn't listed, but its like or dislike is kept in case it comes
-back. Storage shows how full the card is, in GB of 1,000 MB.
+list. A liked song whose file is gone isn't listed, but its like is kept in case it comes back. A
+disliked one stays on the list, so that the dislike can be taken back. Storage shows how full the
+card is, in GB of 1,000 MB.
 
 ## Sound
 
@@ -55,7 +63,9 @@ them it plays the songs on the device, as always.
 - `site.json` is the site description below. The player reads it when it starts.
 
 While the connection works, the next song comes from the site, in the order of the site. It is
-loaded ahead, so short dropouts aren't heard. When the connection fails, the songs on the device go
+loaded ahead, so short dropouts aren't heard. A song that is on the device already plays from there
+and isn't downloaded. New songs are saved, but as long as liked ones are missing on the device, only
+those are. When the connection fails, the songs on the device go
 on, and the site is used again once it has worked for a while. Like and Dislike also reach the site,
 and so does taking a song off the disliked ones. Its own lists of likes and dislikes are brought
 down about once a day. If one of them is suddenly much shorter, it only counts once it has come on

@@ -10,7 +10,8 @@ export { BluetoothSpeaker, KeyboardLayer, KeyboardShift, ListedSong, NetworkTap,
 
 export enum Screen {
     player, settings, speaker, bluetooth, wifi, password, join-open, forget, liked, disliked,
-    account, email, account-password, new-account, original-account, storage, update
+    account, email, account-password, new-account, original-account, storage, remove-disliked,
+    update
 }
 
 /// What the keyboard is for.
@@ -335,6 +336,12 @@ export component App inherits Window {
     in property <string> songs-size;
     in property <string> songs-count;
     callback look-at-storage();
+    /// Whether disliked songs are removed from this device.
+    in property <bool> dislikes-removed;
+    /// Those that are being removed now, and others that could be. Empty if there are none.
+    in property <string> dislikes-leaving;
+    in property <string> dislikes-removable;
+    callback remove-dislikes(bool);
 
     in property <bool> account-available;
     in property <string> account-email;
@@ -540,7 +547,26 @@ export component App inherits Window {
         nearly-full: root.nearly-full;
         songs: root.songs-count;
         songs-size: root.songs-size;
+        removes: root.dislikes-removed;
+        leaving: root.dislikes-leaving;
+        removable: root.dislikes-removable;
+        remove => { root.screen = Screen.remove-disliked; }
+        stop => { root.remove-dislikes(false); }
         back => { root.screen = Screen.settings; }
+    }
+
+    if root.screen == Screen.remove-disliked: QuestionPage {
+        width: 100%;
+        height: 100%;
+        title: "Remove disliked songs?";
+        name: root.dislikes-removable != "" ? root.dislikes-removable : "No songs at the moment";
+        question: "They are deleted from this device for good, and this can't be undone. Songs that are disliked later are deleted too, about a day after the dislike.";
+        yes: "Remove";
+        accept => {
+            root.remove-dislikes(true);
+            root.screen = Screen.storage;
+        }
+        back => { root.screen = Screen.storage; }
     }
 
     if root.screen == Screen.speaker: SpeakerPage {

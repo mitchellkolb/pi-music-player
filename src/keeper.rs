@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    library::{Change, Library, Settings},
+    library::{Change, Dislikes, Library, Settings},
     marks::{Found, Synced, Wanted},
     playlist::Entry,
 };
@@ -28,6 +28,8 @@ pub enum News {
     Restorable(u64, Option<Wanted>),
     /// How much room they take, in bytes.
     Size(u64),
+    /// The disliked songs that are still here.
+    Dislikes(Dislikes),
     /// Whether everything that was chosen is on the disk.
     Saved(bool),
     /// `Change::Flush` has been dealt with, as well as everything before it.
@@ -46,6 +48,9 @@ pub fn run(
     let mut found = find_songs(&mut library, 0, &mut report);
     // The music is already playing. Reading every file takes a while the first time.
     let mut reading = found.then(|| (Instant::now(), 0));
+    // Disliked songs are removed one by one, because everything else comes first.
+    let mut removing = true;
+    let mut removed = 0;
     let mut unsaved = Vec::new();
     let mut retry = RETRY;
     let mut retry_at = None;
@@ -75,6 +80,7 @@ pub fn run(
                     _ => unsaved.is_empty(),
                 };
                 if ready {
+                    removing |= matches!(question, Change::Sync(_));
                     answer(&mut library, question, taps, &mut report);
                 } else {
                     waiting.push(question);
@@ -84,6 +90,7 @@ pub fn run(
         }
         let wait = match (&reading, retry_at) {
             (Some(_), _) => Duration::ZERO,
+            (None, _) if removing && !trouble => Duration::ZERO,
             (None, Some(at)) => at.saturating_duration_since(Instant::now()),
             (None, None) => Duration::MAX,
         };
@@ -104,6 +111,7 @@ pub fn run(
                     // They were about the account before.
                     questions.clear();
                 }
+                removing |= matches!(change, Change::RemoveDisliked(_));
                 // Earlier ones that failed come first, so that the newest always wins.
                 unsaved.push(change);
                 save(&mut library, &mut unsaved, &mut taps, &mut report);
@@ -163,6 +171,20 @@ pub fn run(
                             None
                         }
                     };
+                } else if removing && !trouble {
+                    removing = library.remove_disliked().unwrap_or_else(|error| {
+                        // The next list from the site is reason to try again.
+                        eprintln!("library: a disliked song can't be removed: {error}");
+                        false
+                    });
+                    removed += usize::from(removing);
+                    if removing && removed % 50 == 0 {
+                        report_dislikes(&library, &mut report);
+                    } else if !removing && removed > 0 {
+                        println!("library: {removed} disliked songs removed");
+                        removed = 0;
+                        report_songs(&library, taps, &mut report);
+                    }
                 }
             }
         }
@@ -197,6 +219,8 @@ fn answer(library: &mut Library, question: Change, taps: u64, report: &mut impl 
                 );
                 if changed > 0 {
                     report_songs(library, taps, report);
+                } else {
+                    report_dislikes(library, report);
                 }
             }
             Ok(Synced::Unlikely) => {
@@ -223,15 +247,19 @@ fn save(
         }
     };
     let mut more_to_show = false;
+    let mut dislikes = false;
     if saved {
         for change in unsaved.drain(..) {
             *taps += u64::from(matches!(change, Change::Tap(..)));
             more_to_show |= matches!(change, Change::Account(_) | Change::NewSong(..));
+            dislikes |= matches!(change, Change::RemoveDisliked(_));
         }
     }
     report(News::Saved(unsaved.is_empty()));
     if more_to_show {
         report_songs(library, *taps, report);
+    } else if dislikes {
+        report_dislikes(library, report);
     }
 }
 
@@ -258,13 +286,21 @@ fn report_songs(library: &Library, taps: u64, report: &mut impl FnMut(News)) -> 
         eprintln!("library: {error}");
         Vec::new()
     });
-    let found = !songs.is_empty();
+    let found = songs.iter().any(|song| !song.gone);
     report(News::Songs(songs, taps));
     match library.size() {
         Ok(size) => report(News::Size(size)),
         Err(error) => eprintln!("library: {error}"),
     }
+    report_dislikes(library, report);
     found
+}
+
+fn report_dislikes(library: &Library, report: &mut impl FnMut(News)) {
+    match library.dislikes() {
+        Ok(dislikes) => report(News::Dislikes(dislikes)),
+        Err(error) => eprintln!("library: {error}"),
+    }
 }
 
 #[cfg(test)]
@@ -533,5 +569,106 @@ mod tests {
         // Without anything to save it is quick, too.
         save.send(Change::Flush).unwrap();
         wait_for(&news, flushed);
+    }
+
+    fn dislikes(news: News) -> Option<Dislikes> {
+        match news {
+            News::Dislikes(dislikes) => Some(dislikes),
+            _ => None,
+        }
+    }
+
+    fn disliked(songs: std::ops::Range<usize>) -> Change {
+        let songs = songs.map(|n| Favorite {
+            id: Some(n.to_string()),
+            title: format!("S{n:03}"),
+            artist: "X".into(),
+            tap: Tap::Disliked,
+        });
+        Change::Sync(songs.collect())
+    }
+
+    #[test]
+    fn disliked_songs_are_removed_once_somebody_agrees() {
+        let folder = Folder::new("keeper-dislikes");
+        let name = |n: usize| format!("S{n:03} by X.mp3");
+        for n in 0..80 {
+            let title = format!("S{n:03}");
+            folder.write(&name(n), &Mp3::new().tags(&title, "X", "").build());
+        }
+        folder.write("Mine.mp3", &Mp3::new().tags("Mine", "Me", "").build());
+        let is_here = |n: usize| folder.path().join(name(n)).exists();
+        let here = || (0..80).filter(|n| is_here(*n)).count();
+        let (save, news) = start(folder.path());
+        save.send(Change::Account("ann".into())).unwrap();
+        save.send(disliked(0..40)).unwrap();
+        let found = |wanted: &dyn Fn(Dislikes) -> bool| {
+            wait_for(&news, |news| dislikes(news).filter(|news| wanted(*news)))
+        };
+        let before = found(&|news| news.removable == 40);
+        assert!(!before.on && before.size > 0);
+        assert_eq!(here(), 80);
+
+        save.send(Change::RemoveDisliked(true)).unwrap();
+        let left = wait_for(&news, |news| {
+            songs(news).filter(|songs| songs.iter().filter(|song| song.gone).count() == 40)
+        });
+        assert_eq!(here(), 40);
+        // They stay on the list, so that a dislike can be taken back.
+        assert_eq!(left.len(), 81);
+        assert!(
+            left.iter()
+                .all(|song| song.gone == (song.tap == Some(Tap::Disliked)))
+        );
+
+        // A few new ones go by themselves.
+        save.send(disliked(0..45)).unwrap();
+        wait_for(&news, |news| {
+            songs(news).filter(|songs| songs.iter().filter(|song| song.gone).count() == 45)
+        });
+        assert_eq!(here(), 35);
+        // Many at once wait for somebody.
+        save.send(disliked(0..75)).unwrap();
+        found(&|news| news.on && news.removable == 30 && news.leaving == 0);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(here(), 35);
+
+        // Another account hasn't agreed to anything.
+        save.send(Change::Account("bob".into())).unwrap();
+        found(&|news| !news.on && news.removable == 0);
+        save.send(disliked(75..80)).unwrap();
+        found(&|news| news.removable == 5);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(here(), 35);
+        assert!(folder.path().join("Mine.mp3").exists());
+    }
+
+    #[test]
+    fn a_power_cut_does_not_stop_the_removing() {
+        let folder = Folder::new("keeper-dislikes-cut");
+        for n in 0..3 {
+            let title = format!("S{n:03}");
+            let file = Mp3::new().tags(&title, "X", "").build();
+            folder.write(&format!("{title} by X.mp3"), &file);
+        }
+        let mut library =
+            Library::open(folder.path().into(), folder.path().join("library.db")).unwrap();
+        library.refresh().unwrap();
+        while library.read_details().unwrap() > 0 {}
+        let Change::Sync(favorites) = disliked(0..3) else {
+            unreachable!()
+        };
+        library.sync(favorites).unwrap();
+        library.save(&[Change::RemoveDisliked(true)]).unwrap();
+        // One file is gone, but there was no time to write that down.
+        std::fs::remove_file(folder.path().join("S001 by X.mp3")).unwrap();
+        drop(library);
+        let (_save, news) = start(folder.path());
+        wait_for(&news, |news| {
+            dislikes(news).filter(|news| news.on && news.leaving == 0)
+        });
+        let files = std::fs::read_dir(folder.path()).unwrap().flatten();
+        let songs = files.filter(|file| file.path().extension().is_some_and(|kind| kind == "mp3"));
+        assert_eq!(songs.count(), 0);
     }
 }

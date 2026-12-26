@@ -244,6 +244,11 @@ fn start_music(app: &App, keyboard: &Rc<RefCell<Keyboard>>) {
     let storage = storage::start(songs.clone(), move |space| {
         let _ = weak.upgrade_in_event_loop(move |app| show_space(&app, space));
     });
+    let space = storage.clone();
+    let keep = save.clone();
+    app.on_remove_dislikes(move |on| {
+        let _ = keep.send(library::Change::RemoveDisliked(on));
+    });
     app.on_look_at_storage(move || storage.look());
     let weak = app.as_weak();
     thread::spawn(move || {
@@ -262,13 +267,18 @@ fn start_music(app: &App, keyboard: &Rc<RefCell<Keyboard>>) {
             News::Found(number, songs) => site.found(number, songs),
             News::Restorable(number, song) => site.restorable(number, song),
             News::Songs(songs, taps) => {
-                let count = storage::songs(songs.len());
+                let count = songs.iter().filter(|song| !song.gone).count();
+                let count = storage::songs(count);
                 controls.songs(songs, taps);
                 let _ = weak.upgrade_in_event_loop(move |app| app.set_songs_count(count.into()));
             }
             News::Size(size) => {
                 let size = storage::size(size);
                 let _ = weak.upgrade_in_event_loop(move |app| app.set_songs_size(size.into()));
+            }
+            News::Dislikes(dislikes) => {
+                space.look();
+                let _ = weak.upgrade_in_event_loop(move |app| show_dislikes(&app, dislikes));
             }
             News::Flushed => {
                 let _ = flushed.send(());
@@ -457,6 +467,16 @@ fn show_space(app: &App, space: Option<storage::Space>) {
     app.set_used_space(text(|space| space.used).into());
     app.set_used_share(space.map_or(0.0, storage::Space::used_share));
     app.set_nearly_full(space.is_some_and(storage::Space::is_nearly_full));
+}
+
+fn show_dislikes(app: &App, dislikes: library::Dislikes) {
+    let some = |count: usize, text: String| if count > 0 { text } else { String::new() };
+    let count = |count| some(count, storage::songs(count));
+    let size = storage::size(dislikes.size);
+    let removable = format!("{}, {size}", storage::songs(dislikes.removable));
+    app.set_dislikes_removed(dislikes.on);
+    app.set_dislikes_leaving(count(dislikes.leaving).into());
+    app.set_dislikes_removable(some(dislikes.removable, removable).into());
 }
 
 /// Connects the button that opens the desktop.
@@ -1074,6 +1094,7 @@ mod tests {
 
         an_account_is_entered_and_confirmed(&finger, &keyboard);
         the_messages_cover_the_player(&finger);
+        disliked_songs_are_only_removed_after_a_question(&finger);
 
         scrolling_the_settings_opens_nothing(&finger);
         the_desktop_takes_a_finger_that_stays_for_three_seconds(&finger);
@@ -1407,6 +1428,54 @@ mod tests {
         assert_eq!(*did.borrow(), ["touched"]);
         app.set_restarting(false);
         finger.wait(Duration::from_millis(20));
+    }
+
+    fn disliked_songs_are_only_removed_after_a_question(finger: &Finger) {
+        let app = &finger.app;
+        let did = Rc::new(RefCell::new(Vec::new()));
+        let log = did.clone();
+        app.on_remove_dislikes(move |on| log.borrow_mut().push(on));
+        let show = |on, leaving, removable| {
+            let size = 4_468_149_294;
+            show_dislikes(
+                app,
+                library::Dislikes {
+                    on,
+                    leaving,
+                    removable,
+                    size,
+                },
+            );
+        };
+        let button = || finger.tap(850.0, 420.0);
+        show(false, 0, 531);
+        assert_eq!(app.get_dislikes_removable(), "531 songs, 4.5 GB");
+        finger.open(Screen::Storage);
+        button();
+        finger.wait(Duration::from_millis(20));
+        assert!(app.get_screen() == Screen::RemoveDisliked);
+        // Back changes nothing.
+        finger.tap(316.0, 380.0);
+        finger.wait(Duration::from_millis(20));
+        assert!(app.get_screen() == Screen::Storage);
+        assert_eq!(*did.borrow(), [false; 0]);
+        button();
+        finger.wait(Duration::from_millis(20));
+        finger.tap(708.0, 380.0);
+        finger.wait(Duration::from_millis(20));
+        assert!(app.get_screen() == Screen::Storage);
+        assert_eq!(*did.borrow(), [true]);
+        // Stopping needs no question.
+        show(true, 480, 0);
+        button();
+        assert_eq!(*did.borrow(), [true, false]);
+        // Many new ones have to be agreed to again.
+        show(true, 0, 30);
+        button();
+        finger.wait(Duration::from_millis(20));
+        assert!(app.get_screen() == Screen::RemoveDisliked);
+        assert_eq!(did.borrow().len(), 2);
+        finger.open(Screen::Player);
     }
 
     const MOMENT: Duration = Duration::from_millis(300);

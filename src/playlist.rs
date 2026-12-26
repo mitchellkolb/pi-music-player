@@ -8,6 +8,8 @@ use std::{
 
 /// How many songs Back can go through. The player runs for months, so there is a limit.
 const HISTORY: usize = 500;
+/// How often a liked song plays in random order while every other song plays once.
+const LIKED: usize = 2;
 
 /// What somebody last tapped for a song. It can only be one of these, so a song is never
 /// liked and disliked at the same time.
@@ -51,6 +53,8 @@ pub struct Entry {
     pub tap: Option<Tap>,
     /// Which tap it was. Later ones have higher numbers.
     pub turn: i64,
+    /// Its file was removed, so it is only here for its dislike.
+    pub gone: bool,
 }
 
 pub struct Playlist {
@@ -64,8 +68,8 @@ pub struct Playlist {
     /// In fixed order, only the current song.
     history: Vec<PathBuf>,
     position: usize,
-    /// Songs that don't come up again until all the others have.
-    played: HashSet<PathBuf>,
+    /// How often songs have played in this round. A new one begins when none is left.
+    played: HashMap<PathBuf, usize>,
     /// Taps that the library doesn't know yet, with their turns and numbers. They are newer
     /// than anything it says.
     tapped: HashMap<PathBuf, (Option<Tap>, i64, u64)>,
@@ -84,7 +88,7 @@ impl Default for Playlist {
             shuffle: true,
             history: Vec::new(),
             position: 0,
-            played: HashSet::new(),
+            played: HashMap::new(),
             tapped: HashMap::new(),
             turn: 0,
             taps: 0,
@@ -111,7 +115,7 @@ impl Playlist {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.songs.is_empty()
+        self.songs.iter().all(|song| song.gone)
     }
 
     pub fn list(&self) -> List {
@@ -123,7 +127,9 @@ impl Playlist {
     }
 
     pub fn has_liked_songs(&self) -> bool {
-        self.songs.iter().any(|song| song.tap == Some(Tap::Liked))
+        self.songs
+            .iter()
+            .any(|song| song.tap == Some(Tap::Liked) && !song.gone)
     }
 
     pub fn count(&self, tap: Tap) -> usize {
@@ -153,7 +159,8 @@ impl Playlist {
     }
 
     pub fn has_file(&self, path: &Path) -> bool {
-        self.places.contains_key(path)
+        let place = self.places.get(path);
+        place.is_some_and(|place| !self.songs[*place].gone)
     }
 
     /// A tap that the library doesn't know yet, also for a song that isn't on the device.
@@ -237,6 +244,7 @@ impl Playlist {
 
     fn fits(&self, song: &Entry) -> bool {
         match self.list {
+            _ if song.gone => false,
             List::All => song.tap != Some(Tap::Disliked),
             List::Liked => song.tap == Some(Tap::Liked),
         }
@@ -253,7 +261,7 @@ impl Playlist {
     }
 
     fn add(&mut self, path: PathBuf) {
-        self.played.insert(path.clone());
+        *self.played.entry(path.clone()).or_default() += 1;
         if !self.shuffle {
             self.history.clear();
         } else if self.history.len() == HISTORY {
@@ -268,22 +276,43 @@ impl Playlist {
         if choice.is_empty() {
             // Every song of this list has played, so a new round begins.
             let mut played = std::mem::take(&mut self.played);
-            played.retain(|path| !self.has(path));
+            played.retain(|path, _| !self.has(path));
             self.played = played;
             choice = self.not_played();
         }
+        // A liked song doesn't come back soon, unless only such songs are left.
+        let recent = self.recent();
+        let rested = choice.iter().filter(|path| !recent.contains(*path));
+        let rested: Vec<&Path> = rested.copied().collect();
         let only = || self.current().filter(|path| self.has(path));
-        fastrand::choice(choice).or_else(only).map(Path::to_owned)
+        fastrand::choice(rested)
+            .or_else(|| fastrand::choice(choice))
+            .or_else(only)
+            .map(Path::to_owned)
     }
 
-    /// The songs that can come next, without the one that is playing now.
+    /// The songs that can come next, without the one that is playing now. One that can still
+    /// play twice is in there twice, so that it is twice as likely.
     fn not_played(&self) -> Vec<&Path> {
+        let left = |song: &Entry| {
+            let often = match (self.list, song.tap) {
+                (List::All, Some(Tap::Liked)) => LIKED,
+                _ => 1,
+            };
+            often.saturating_sub(self.played.get(&song.path).copied().unwrap_or(0))
+        };
         self.songs
             .iter()
-            .filter(|song| self.fits(song) && !self.played.contains(&song.path))
-            .map(|song| song.path.as_path())
-            .filter(|path| self.current() != Some(path))
+            .filter(|song| self.fits(song) && self.current() != Some(&song.path))
+            .flat_map(|song| std::iter::repeat_n(song.path.as_path(), left(song)))
             .collect()
+    }
+
+    /// The last songs, up to a quarter of the list.
+    fn recent(&self) -> HashSet<&Path> {
+        let songs = self.songs.iter().filter(|song| self.fits(song)).count();
+        let played = self.history.iter().rev().take(songs / 4);
+        played.map(PathBuf::as_path).collect()
     }
 }
 
@@ -343,8 +372,42 @@ mod tests {
         playlist.set_list(List::All);
         playlist.set_shuffle(false);
         playlist.set_shuffle(true);
-        heard.extend(songs(&mut playlist, 20));
+        // The liked ones play twice.
+        heard.extend(songs(&mut playlist, 25));
         assert_eq!(heard.iter().collect::<HashSet<_>>().len(), 30);
+    }
+
+    #[test]
+    fn liked_songs_play_twice_as_often_but_not_soon_again() {
+        let mut playlist = playlist(100);
+        for song in 0..40 {
+            tap(&mut playlist, song, Tap::Liked);
+        }
+        for _ in 0..10 {
+            let round = songs(&mut playlist, 140);
+            for song in 0..100 {
+                let song = PathBuf::from(song.to_string());
+                let times = round.iter().filter(|other| **other == song).count();
+                let liked = playlist.tap(&song) == Some(Tap::Liked);
+                assert_eq!(times, if liked { 2 } else { 1 }, "{song:?}");
+            }
+        }
+        // With as many others left, there is always one that has rested.
+        let mut playlist = self::playlist(100);
+        for song in 0..40 {
+            tap(&mut playlist, song, Tap::Liked);
+        }
+        let heard = songs(&mut playlist, 60);
+        for (n, song) in heard.iter().enumerate() {
+            let soon = &heard[n + 1..(n + 25).min(heard.len())];
+            assert!(!soon.contains(song), "{song:?}");
+        }
+        // In their own list, every one plays once.
+        playlist.set_list(List::Liked);
+        playlist.played.clear();
+        playlist.next();
+        let round = songs(&mut playlist, 40);
+        assert_eq!(round.iter().collect::<HashSet<_>>().len(), 40);
     }
 
     #[test]

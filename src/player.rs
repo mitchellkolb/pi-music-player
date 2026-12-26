@@ -403,7 +403,7 @@ where
     fn obey(&mut self, command: Command) {
         match command {
             Command::Songs(songs, seen) => {
-                if songs.is_empty() && !self.playlist.is_empty() {
+                if songs.iter().all(|song| song.gone) && !self.playlist.is_empty() {
                     // A folder that can't be read for a moment is no reason to stop.
                     return;
                 }
@@ -623,6 +623,7 @@ where
             None => Origin::Device,
             Some(_) if !self.online || !self.wants_site() => Origin::SiteEnds,
             Some(item) => match item.keeping {
+                Keeping::New if !item.is_wanted() => Origin::Site,
                 Keeping::No => Origin::Site,
                 Keeping::New | Keeping::Asked => Origin::SiteNew,
                 Keeping::Saved => Origin::SiteSaved,
@@ -672,7 +673,8 @@ where
         match self.playlist.new_tap(song) {
             Some(tap) => tap,
             None if self.playlist.has_file(song) => self.playlist.tap(song),
-            None => passed(),
+            // Its file may have been removed because of the tap.
+            None => self.playlist.tap(song).or_else(passed),
         }
     }
 
@@ -701,7 +703,7 @@ where
         };
         let wanted = listened || item.is_liked();
         let stream = item.stream.as_ref().filter(|stream| stream.is_whole());
-        if item.keeping == Keeping::New
+        if item.is_wanted()
             && wanted
             && let Some(stream) = stream
         {
@@ -961,7 +963,7 @@ where
             if let Some(samples) = playing.song.read() {
                 output.push(samples);
                 playing.samples += samples.len();
-                if !playing.heard && playing.progress.is_some() {
+                if !playing.heard && self.on_site {
                     playing.heard = true;
                     self.tell_started();
                     return Ok(Duration::ZERO);
@@ -1006,10 +1008,25 @@ where
             self.give_up_site_song(false, Say::Trouble);
             return Some(Duration::ZERO);
         };
-        let Some(stream) = item.stream.as_ref().filter(|_| item.is_ready()) else {
-            return Some(IDLE);
+        let opened = match item.stream.as_ref().filter(|_| item.has_sound()) {
+            Some(stream) => {
+                Song::from_stream(stream).map(|(song, progress)| (song, Some(progress)))
+            }
+            None if item.has_file => match Song::open(&item.path) {
+                Ok(song) => Ok((song, None)),
+                Err(error) => {
+                    // The site has it as well.
+                    println!("downloading a song again: {error}");
+                    if let Some(item) = self.program.current_mut() {
+                        item.has_file = false;
+                    }
+                    self.waiting = Instant::now() + PATIENCE;
+                    return Some(Duration::ZERO);
+                }
+            },
+            None => return Some(IDLE),
         };
-        let Ok((mut song, progress)) = Song::from_stream(stream) else {
+        let Ok((mut song, progress)) = opened else {
             println!("a song from the site can't be played");
             self.give_up_site_song(true, Say::Trouble);
             return Some(Duration::ZERO);
@@ -1024,7 +1041,7 @@ where
         self.set_notice(None);
         self.song = Some(Playing {
             song,
-            progress: Some(progress),
+            progress,
             samples: 0,
             heard: false,
             ended: false,
@@ -1455,6 +1472,8 @@ mod tests {
             tap: Some(Tap::Liked),
             own: true,
             unknown: false,
+            has_file: false,
+            can_wait: false,
         };
         player.controls.site(FromSite::Online(true));
         let songs = vec![(offer.clone(), found)];
@@ -1501,6 +1520,8 @@ mod tests {
                 tap: None,
                 own: false,
                 unknown: false,
+                has_file: false,
+                can_wait: false,
             };
             (offer.clone(), found)
         });
@@ -1510,6 +1531,95 @@ mod tests {
             send_sound(player, offer);
         }
         offers
+    }
+
+    #[test]
+    fn a_song_that_is_here_already_is_not_downloaded() {
+        let songs = [("a", song("a")), ("here", song("here"))];
+        let player = Fixture::new("here", true, &songs);
+        player.next_song();
+        let offers: Vec<_> = ["Here", "Lost", "New"]
+            .map(|title| Offer::test(title, title, "Ann", false))
+            .into();
+        let found = |name: &str, has_file, can_wait| Found {
+            path: player.path(name),
+            on_device: has_file,
+            tap: None,
+            own: false,
+            unknown: false,
+            has_file,
+            can_wait,
+        };
+        let found = [
+            found("here", true, false),
+            // The library is wrong about this one.
+            found("lost", true, false),
+            found("new", false, true),
+        ];
+        player.controls.site(FromSite::Online(true));
+        let list = offers.iter().cloned().zip(found).collect();
+        player.controls.site(FromSite::Songs(list, true));
+        // It has the title that the site gives it, and the site hears that it plays.
+        player.expect(&Did::Song("Here".into(), false));
+        let asked = |wanted: &dyn Fn(&Say) -> bool| loop {
+            let say = player.said.recv_timeout(Duration::from_secs(20)).unwrap();
+            if let Say::Need(need) = &say {
+                let here = |song| Arc::ptr_eq(song, &offers[0]);
+                assert!(!need.songs.iter().any(here));
+            }
+            if wanted(&say) {
+                break;
+            }
+        };
+        asked(&|say| matches!(say, Say::Started(song, None) if Arc::ptr_eq(song, &offers[0])));
+        // Without its file, a song is downloaded after all.
+        asked(&|say| {
+            let lost = |song| Arc::ptr_eq(song, &offers[1]);
+            matches!(say, Say::Need(need) if need.songs.iter().any(lost))
+        });
+        send_sound(&player, &offers[1]);
+        send_sound(&player, &offers[2]);
+        player.expect(&Did::Song("Lost".into(), false));
+        player.expect(&Did::Song("New".into(), false));
+        player.expect(&Did::Song("a".into(), false));
+        // Nobody likes the new one, and there are liked songs to download first.
+        let said: Vec<_> = player.said.try_iter().collect();
+        assert!(!said.iter().any(|say| matches!(say, Say::Save(_))));
+    }
+
+    #[test]
+    fn a_removed_song_never_plays_but_its_dislike_can_be_taken_back() {
+        let player = Fixture::new("removed", true, &[("a", song("a"))]);
+        let entry = |name: &str, tap, gone| Entry {
+            path: player.path(name),
+            title: name.into(),
+            tap,
+            gone,
+            ..Entry::default()
+        };
+        let songs = vec![
+            entry("a", None, false),
+            entry("b", Some(Tap::Disliked), true),
+        ];
+        player.controls.songs(songs, 0);
+        player.controls.show(Tap::Disliked);
+        player.expect(&Did::Listed(Tap::Disliked, vec!["b".into()]));
+        player.said.try_iter().for_each(drop);
+        player.controls.put(player.path("b"), Tap::Neither);
+        player.wait_for_songs(8);
+        assert!(player.titles().iter().all(|title| title == "a"));
+        assert!(
+            player
+                .said
+                .try_iter()
+                .any(|say| matches!(say, Say::Restore))
+        );
+        assert!(
+            player
+                .saved()
+                .iter()
+                .any(|change| change.contains("Neither"))
+        );
     }
 
     fn send_sound(player: &Fixture, offer: &Arc<Offer>) {
@@ -1531,6 +1641,8 @@ mod tests {
             tap: None,
             own: false,
             unknown: false,
+            has_file: false,
+            can_wait: false,
         };
         let slow = Offer::test("9", "Slow", "Ann", false);
         let songs = vec![(slow.clone(), found)];

@@ -45,6 +45,10 @@ pub struct Item {
     pub picture: Option<Box<[u8]>>,
     /// The library couldn't look it up.
     unknown: bool,
+    /// It plays from its file on this device.
+    pub has_file: bool,
+    /// It is only saved if somebody likes it.
+    can_wait: bool,
     /// It can't be played, or the site has just been told that somebody dislikes it.
     gone: bool,
 }
@@ -58,7 +62,17 @@ impl Item {
         !self.gone && self.tap != Some(Tap::Disliked)
     }
 
+    /// Whether it is to be saved once somebody has listened to it.
+    pub fn is_wanted(&self) -> bool {
+        self.keeping == Keeping::New && (self.is_liked() || !self.can_wait)
+    }
+
     pub fn is_ready(&self) -> bool {
+        self.has_file || self.has_sound()
+    }
+
+    /// Whether enough of it has arrived from the site.
+    pub fn has_sound(&self) -> bool {
         let stream = self.stream.as_ref();
         stream.is_some_and(|stream| stream.is_ready(self.offer.seconds))
     }
@@ -128,6 +142,8 @@ impl Program {
                 stream: None,
                 picture: None,
                 unknown: found.unknown,
+                has_file: found.has_file,
+                can_wait: found.can_wait,
                 gone: false,
                 offer,
             });
@@ -238,7 +254,7 @@ impl Program {
         }
         // One that is on its way stays in the list, because nobody may give it up.
         let wanted = wanted.into_iter().map(|n| &self.items[n]);
-        let wanted = wanted.filter(|item| !item.gone && !item.is_whole());
+        let wanted = wanted.filter(|item| !item.gone && !item.has_file && !item.is_whole());
         let mut songs: Vec<_> = wanted.map(|item| item.offer.clone()).collect();
         if playing {
             songs.splice(0..0, self.need_to_finish().songs);
@@ -338,6 +354,8 @@ mod tests {
                 tap: *tap,
                 own: tap.is_some(),
                 unknown: false,
+                has_file: false,
+                can_wait: false,
             };
             (Offer::test(&n.to_string(), "Rain", "Ann", false), found)
         });
@@ -491,6 +509,8 @@ mod tests {
                 tap,
                 own,
                 unknown: false,
+                has_file: false,
+                can_wait: false,
             };
             let offer = Offer::test(&n.to_string(), "Rain", "Ann", site);
             program.add(vec![(offer, found)], false);

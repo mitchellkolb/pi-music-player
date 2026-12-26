@@ -194,6 +194,13 @@ export component StoragePage inherits Page {
     in property <bool> nearly-full;
     in property <string> songs;
     in property <string> songs-size;
+    /// Whether disliked songs are removed.
+    in property <bool> removes;
+    /// How many are being removed, and how many others could be. Empty if there are none.
+    in property <string> leaving;
+    in property <string> removable;
+    callback remove();
+    callback stop();
 
     title: "Storage";
 
@@ -234,8 +241,57 @@ export component StoragePage inherits Page {
         }
     }
 
+    Rectangle {
+        x: 32px;
+        y: 372px;
+        width: 960px;
+        height: 96px;
+        border-radius: 12px;
+        background: Theme.bar;
+
+        Text {
+            x: 28px;
+            y: 10px;
+            width: 640px;
+            height: 40px;
+            vertical-alignment: center;
+            overflow: elide;
+            text: root.leaving != "" ? "Removing disliked songs…" : "Disliked songs";
+            color: Theme.text;
+            font-size: 28px;
+            font-weight: 600;
+        }
+
+        Text {
+            x: 28px;
+            y: 50px;
+            width: 640px;
+            height: 36px;
+            vertical-alignment: center;
+            overflow: elide;
+            text: root.leaving != "" ? root.leaving + " left"
+                : root.removable != "" ? root.removable + " on this device"
+                : root.removes ? "Removed about a day after the dislike"
+                : "They stay on this device";
+            color: Theme.quiet;
+            font-size: 24px;
+        }
+
+        Button {
+            property <bool> stops: root.removes && (root.leaving != "" || root.removable == "");
+
+            x: 692px;
+            width: 252px;
+            height: 72px;
+            label: self.stops ? "Stop removing" : "Remove…";
+            clicked => {
+                if self.stops { root.stop(); } else { root.remove(); }
+            }
+        }
+    }
+
     if root.nearly-full: Text {
-        y: 384px;
+        y: 474px;
         width: 860px;
         horizontal-alignment: center;
         wrap: word-wrap;
